@@ -1,0 +1,215 @@
+# 系统设计
+
+这是实施提案。除[源码证据](UPSTREAM_ANALYSIS.md)与[环境记录](PROGRESS.md)外，参数与选型均待阶段验证。先用普通 Python 实现可离线跑通的检索与评分，只有出现多路径和循环才引入图运行时。数据协议和统计口径见[评测计划](EVALUATION_PLAN.md)。
+
+## 1. 边界与依赖
+
+```mermaid
+flowchart LR
+    S[快照校验与划分] --> C[原句与语料快照] --> I[分块与索引]
+    S --> Q[无标签问题]
+    Q --> R[策略与预算]
+    A[CLI / HTTP / MCP] --> R
+    R --> T[检索]
+    I --> T
+    T --> E[累积证据]
+    E --> P[上下文构建] --> G[生成与引用检查]
+    E -->|缺口| B[受限补检]
+    G -->|需补证| B
+    B --> R
+    G --> O[封存逐题结果]
+    R -->|失败或终止| O
+    E -->|证据不足且不能补检| O
+    S --> L[隔离标签]
+    O --> M[离线评分]
+    L --> M
+```
+
+上图仅示依赖。运行顺序以第 4、5 节为准。可信构建程序校验标签并隔离写出。评测侧仅用于获准评分、审计与受控集构造。生产路径不能访问评测包、原始带标签样本、划分规则或样本难度。受控集构造只交付去标注后的不可变语料视图。
+
+**建议目录，按需建立**。`src/deeprag/` 下采用以下分工，仓库根部另设 `tests/`、`configs/`（无密钥）和必要的 `scripts/`。Phase 1 不创建后续阶段的占位目录。
+
+**实施时机**。A01–A03 仅做最小 Python 工程与依赖锁、文件校验、临时写入与原子发布、JSON 清单、稳定结构与身份映射、明确的异常、确定性抽样和必要的 pytest 测试。不预建抽象层、工厂、注册器、插件系统或空模块。后文均按阶段实施。A09 再处理实验续跑及按需采用的 SQLite 事务账本，涉及真实计费时才引入并发费用预留和结算。多层模型缓存随对应调用引入，LangGraph 状态恢复留到 Phase 4，完整 API 治理和生产监控留到 Phase 6，分布式缓存按实际需求另评。
+
+| 模块 | 职责与依赖方向 |
+|---|---|
+| `domain/`、`settings.py` | 不可变 ID、请求、结果、错误与非敏感配置。领域对象不导入框架客户端 |
+| `data/`、`indexing/` | 独立构造程序读取 raw，校验并写只读视图。索引器只读语料快照，写版本清单 |
+| `adapters/`、`storage/` | 模型、检索存储、缓存及账本的具体实现，满足上层小接口。隔离网络和序列化 |
+| `retrieval/`、`query/` | 检索编排、融合及重排，查询改写与依赖计划。只接收领域输入和注入的适配器 |
+| `evidence/`、`workflows/` | 选句、上下文、证据判定与引用。应用服务组合以上能力，先线性后按需上图 |
+| `tools/`、`api/` | 将应用能力投影为工具、MCP、FastAPI。核心模块不导入传输层 |
+| `experiments/`、`evaluation/` | 前者冻结配置、发起与记录请求，后者在预测封存后单独读 gold 和预测。离线重算不能调用模型 |
+
+Python 3.12 与 uv 是首选起点，以锁文件和干净环境验证依赖。边界用 Pydantic 严格校验并禁止多余字段，Pydantic Settings 仅在对应入口按用途加载，不全局自动读取 .env。内部简单记录可用 dataclass。用 pytest 做离线验收，重型评测器、数据库、服务依赖分组隔离。LangChain 只在确需其协议适配时局部使用，避免跨版本耦合；不整体引入 FlashRAG。Graph RAG、训练、OCR/多模态、复杂前端、多 Agent、长期记忆和集群部署不在当前范围。
+
+## 2. 数据身份与句级证据
+
+### 2.1 第一批固定数据源与审计
+
+A01–A03 以[既有上游记录](UPSTREAM_ANALYSIS.md)为依据。以下是待实际验证的契约。此前只核对过元数据和实时样例结构，首行、目录或 HEAD 响应均不能代替真实分片验收。
+
+| 字段 | 固定预期 |
+|---|---|
+| `dataset` | `hotpotqa/hotpot_qa` |
+| `revision` | `1908d6afbbead072334abe2965f91bd2709910ab` |
+| `config` / `split` / `mode` | `distractor` / `validation` / `labeled` |
+| `file` | `distractor/validation-00000-of-00001.parquet` |
+| `expected_size_bytes` / `expected_rows` | `27452575` / `7405` |
+| `expected_sha256` | `c20b638ca82b21d04fe12e14ff417ad05153d4d215a65de54497fca4e972f7c6` |
+
+A01 在获授权后核实固定 HTTPS 来源、许可、重定向与完整性。每次先复验已有文件的大小和 SHA-256，合法快照离线复用。新文件在目标目录临时写入，独立核对字节数、摘要及实际解析行数后再原子发布，最后原子发布 JSON 清单。下载失败、中断或校验错误不替换有效文件。来源不可用或实际契约有差异时，记录预期、实测及原因，等待决策，禁止静默换版本、数据集或镜像。
+
+A02 将官方 JSON 的 `_id` 与 Parquet 的 `id` 映射为同一非空字符串 `original_id`。官方嵌套对按原序解包，平行列先逐层检查等长及类型再配对，禁止截短。`labeled` 强制校验 answer、supporting_facts、type、level，标签缺失、类型非法或映射失败均不得自动降级。`unlabeled` 仅用于显式声明的合法无标签输入，不生成虚假标签，依赖标签的评分不适用。
+
+| 层级与判定 | 处理 |
+|---|---|
+| 文件级 ERROR | 大小、摘要、实际物理行数有一项不符，或文件不可解析。单独记文件故障，不能计作一条错误记录 |
+| 记录级 ERROR | 问题 ID 缺失或重复，必需字段缺失、类型非法、标题为空、平行列错长、规范化问题为空 |
+| 记录级 ERROR | 同题标题无法唯一定位，支持事实标题不存在，原始句子编号非整数、负数或越界，必需标签缺失、无法解析或映射 |
+| WARNING | 空句仍能保留原始编号和对应关系。异常大的近重复分量另记组级警告，报告规模并审核划分影响 |
+| 正常 | 跨题同标题而正文不同，保留为不同文档 |
+
+物理身份使用固定快照标识、分片名和原始零基行号，先绑定再变换顺序。即使没有问题 ID 也能定位。文件可安全解析时尽量全量审计，包括隔离区内可解析但不合格的文件。先收集每行所有原因，再按 ID 标记**所有**冲突行，不能只保留首条。每个原因按涉及的物理记录分别计数，多错行在 ERROR 总数只算一次。仅 WARNING 的行计入通过。核对 `实际物理记录数 = 通过记录数 + ERROR 记录数`，不把文件级错误算入。无法读全时标明审计不完整。未解决 ERROR 或审计不完整时禁止发布正式划分，不按通过子集偷偷缩小分母。
+
+### 2.2 三层数据视图
+
+| 视图 | 允许访问者 | 数据范围 |
+|---|---|---|
+| 原始数据视图 | 可信构建程序 | 原始记录、问题 ID、问题、逐题候选标题、原句与顺序、答案、Supporting Facts、类型、难度、来源位置及物理记录身份 |
+| 推理数据视图 | 检索器、路由器、生成器和业务工作流 | 不透明 `sample_id`、问题文本、独立 `document_id` 和 `chunk_id`、原始 `document_title`、可见原句及原始零基 `sent_id`。仅按策略需要增加经批准的非敏感字段 |
+| 评测与溯源视图 | 仅可信离线评测器及审计程序 | 原始 ID 与稳定 ID 的映射、物理位置、原始文档来源、完整 `source_refs` 和证据映射、标准答案、支持事实、类型、难度及其他评测字段 |
+
+构建程序写入隔离的映射表，推理进程只挂载按白名单投影的只读输入。独立的文件权限、入口和序列化边界共同隔离，哈希 ID 不能替代访问控制。标题是可用知识。禁止向推理入口传递原始数据、原题 ID、答案、支持事实标签、类型与难度、反向映射、来源位置、文档原属问题、可恢复逐题候选关系的元数据或评测专用字段。嵌套字段、缓存、提示和工具输出同样受限。
+
+- Distractor 由可信运行器为当前题绑定候选范围。检索只获得可见文档，不下发题目与来源对照表。
+- Pooled Context 中所有题共享同一池。不得按题保留候选分组、来源排序或问题成员标志，不得据此过滤、优先召回或重排。索引只使用独立文档和切片身份。
+- A01–A03 验证投影、不可越权读取和标签扰动契约。A04 才验证真实语料池、切片、逐题作用域与跨题隔离。下表中涉及检索、生成的对象按阶段引入。
+
+| 对象 | 必要字段及约束 |
+|---|---|
+| `DatasetSnapshot` / `SplitManifest` | 固定来源、版本与五类摘要留在可信侧。运行日志分离，不下发完整清单 |
+| `QuestionInput` / `GoldRecord` | 前者只有 sample_id、question。后者含 sample_id、answer、supporting_facts、type、level，隔离保存 |
+| `SourceRef` | 追溯层记录快照、物理身份、原始段落序号、标题和内容校验，独立语料改用原生记录键。与文档、块、原句的多对多关系留在侧表 |
+| `Document` / `SentenceRef` | document_id、document_title、有序原句与原始零基 sent_id。清洗文本另存，不覆盖原文。必要的原文区间 [start,end) 与 offset_map 由追溯层保存 |
+| `Chunk` | chunk_id、document_id、document_title、sentence_ids、可见文本。版本、切分区间及来源关系由可信构建清单关联 |
+| `Candidate` | chunk_ref、经批准的每路 channel/query_id/hop/rank/raw_score、fusion_score、rerank_input_index、rerank_score。保留检索通道，不附原题归属 |
+| `Evidence` | evidence_id、document_id、document_title、chunk_ids、sentence_ids、可见原句及必要的子问题关联。按证据 ID 离线追溯同一句的多个命中块 |
+| `Prediction` | schema_version、run_id、sample_id、mode、status、answer、citations、stop_reason、usage、timings、trace_id。citation 关联 claim_span、evidence_id 与具体句引用。原始返回与解析结果分开、受限保存 |
+
+### 2.3 稳定身份与五类摘要
+
+记 `H(x)` 为规范 JSON 对象经 UTF-8 编码后取 SHA-256，输出 64 位小写十六进制。对象键递归按 Unicode 码点字典序排序，分隔符固定为 `,` 和 `:`，无额外空白、BOM 或末尾换行。采用 Python JSON 的 `ensure_ascii=False`、`allow_nan=False` 规则，拒绝非有限数值及非法 Unicode。计数和规则参数用整数，阈值用整数分子、分母。原文不做 Unicode 归一化，问题规范化仅用于分组。除显式排序的数组外均保留原序。
+
+第一版 `sample_id = H({"identity_version":"sample-v1","namespace":"hotpotqa/hotpot_qa","original_id":"<original_id>"})`，其中 `<original_id>` 替换为原始问题 ID 字符串。逻辑命名空间跨等价格式相同。不得引入物理行号、UUID、遍历顺序、标签、revision 或整文件摘要。原 ID 与稳定 ID 的双向表只在可信构建和隔离评测侧使用。分组和划分使用同一 H，字段见[评测计划第 1 节](EVALUATION_PLAN.md)。
+
+| 名称 | 固定输入与顺序 |
+|---|---|
+| `snapshot_digest` | 固定 revision 下单个原始分片的全部字节直接取 SHA-256，不先转 JSON。外部记录文件名、revision 和字节数 |
+| `unlabeled_content_digest` | H 的对象含 `version=content-v1` 和 `records`。按 sample_id 升序，每项为 sample_id、question、documents。每个文档含 document_title、sentences，保留题内原始候选顺序、原句顺序和空句。此关联只在可信构建侧计算 |
+| `gold_digest` | H 的对象含 `version=gold-v1` 和按 sample_id 升序的 records。每项为 sample_id、answer、supporting_facts、type、level。支持事实转为有序的 `[title,sent_id]` 对，保留原标注顺序。合法 unlabeled 模式以 null 表示不适用 |
+| `split_identity_digest` | H 的对象含 split_version、group_version、seed、targets 和 partitions。targets 为按 Smoke、Development、Final 排列的三个目标数组成的数组，partitions 按 Smoke、Development、Final、Reserve 固定顺序，各项含 name 和分配顺序的 groups，每组含 group_id 与升序 sample_ids。禁止依赖原始文件或标签摘要 |
+| `manifest_digest` | H 的对象含 `version=manifest-v1`、dataset、revision、config、split、file、mode、`schema_version=hotpot-v1`、identity_version、expected_size_bytes、expected_rows、expected_sha256 及以上四项同名摘要字段。仅对完整数据清单计算，独立于后续实验运行清单 |
+
+所有摘要排除自身字段。时间戳、下载时间、执行耗时、本地绝对路径、临时目录及其他易变量另存运行记录。打乱内存遍历顺序不改变源文件、稳定身份或确定性摘要。在内存中合法改变标签，仅 `gold_digest` 与依赖它的 `manifest_digest` 应变，重新写出不同文件字节时还会改变对应快照摘要。纯内存操作不改变磁盘 `snapshot_digest`。两种情况下 sample_id、无标签内容、分组和划分均应保持一致，合成变体不能覆盖冻结清单。
+
+### 2.4 文档身份和证据往返
+
+1. A04 起，`document_id` 由语料逻辑命名空间、原始标题、原句序列摘要及分段版本按 H 派生，不编码原题 ID、物理位置或归属。只有同标题且完整有序原句相同的段落才可合并，全部别名留在追溯表。同标题不同版本、相同正文不同标题分开。不能以正文哈希充当来源。
+2. 可信侧将 `corpus_version` 绑定无标签内容、协议、构建样本清单、作用域、去重版本、可见文档与变体清单。原文件与溯源摘要在审计清单独立关联，不因纯标签变动改变检索输入。`chunk_id` 由 document_id、分块版本、有序原句编号和区间派生，实际查找键含 corpus_version。`index_version` 再绑定 chunk 清单、预处理、算法、模型/分词器、维度、距离、参数、后端版本与构建种子。避免相互递归计算摘要。
+3. 第一版按原句连续组块，候选为每 3 句一块、无重叠、尾块保留，索引文本用标题和原句。后续比较整段、不同窗口与重叠。空句保留位置。超长句若必须拆分保留原句及偏移，只有区间并集覆盖全句才算完整命中。删除句子用可见位图保留原号，重建派生文本与索引，不能从邻接窗口复活。别名、重叠块和重复来源同步处理。
+4. 原始 rank、融合、重排、入模、引用各保留有序 ID 快照。重排请求携带本地 `index → chunk_ref` 表。模型只可从最终可见证据的短编号选句，服务端查映射还原标题与句子编号。不得用模糊文本反查、重新断句或让模型猜位置。合并展示时保留可见引用，完整出处由审计侧关联。压缩优先抽取，概述不能产生新的原句身份。
+5. 评分侧用每题原始标题和原句编号解析 gold，再校验配套原文与来源。共享语料内标题相同但句子不同不能误记覆盖。另存内部冲突诊断，官方导出仍按原始标题和零基句子编号，不修改官方算法。相同文档、不同分块下都需验证往返。
+
+### 2.5 最小接口提案
+
+以下为逐阶段的类型签名草案。load_snapshot 和 build_documents 只供可信构建程序使用，export_hotpot 只供离线评分程序使用。输入集合有序，Scope 由可信运行器绑定，仅传必要的版本与可见范围句柄，不传原始归属或评测元数据。CallContext 只持截止时间、预算句柄、追踪 ID，不含 gold 或密钥。
+
+```text
+load_snapshot(manifest: DatasetSnapshot) -> Iterator[RawRecord]
+build_documents(records: Iterable[ContextRecord], scope: Scope) -> Iterable[Document]
+chunk(document: Document, policy: ChunkPolicy, scope: Scope) -> Sequence[Chunk]
+resolve(chunk_ref: ChunkRef, sentence_ids: Sequence[int], scope: Scope) -> Evidence
+Retriever.search(query: str, scope: Scope, top_k: int, ctx: CallContext) -> Sequence[Candidate]
+EmbeddingAdapter.embed(texts: Sequence[str], role: EmbedRole, ctx: CallContext) -> EmbeddingBatch
+RerankerAdapter.rerank(query: str, candidates: Sequence[Candidate], top_n: int, ctx: CallContext) -> RerankBatch
+LLMAdapter.generate(request: GenerationRequest, ctx: CallContext) -> GenerationResult
+answer_question(item: QuestionInput, scope: Scope, ctx: CallContext) -> Prediction
+export_hotpot(predictions: Sequence[Prediction], manifest: SplitManifest) -> OfficialPredictions
+```
+
+网络接口采用异步调用，离线 Mock 遵守同一结构。返回批次均带 usage 和服务可提供的版本号。GenerationRequest 包含最终 messages、可选工具定义、输出 schema 及生成参数。GenerationResult 区分文本、工具请求、结束原因和用量。Prediction 的 mode 区分 retrieval_only、mock、online、replay。只在合法回答时填充 answer，拒答或异常显式记录状态，官方导出规则见评测计划。
+
+## 3. 检索与模型适配
+
+- **BM25**。1A 优先 rank_bm25 的 BM25Okapi，候选 k1=1.5、b=0.75、epsilon=0.25，记录英文大小写处理与词边界规则。构建和查询共用 tokenizer。每题或共享范围单独计算统计量，不能用全局 IDF 冒充逐题索引。按词项相交识别无匹配，不以 score>0 过滤。分降序后按稳定 ID 排序。内存扫描超预算时比较 bm25s 等倒排引擎，单列变更。
+- **Dense**。Phase 2 经单独授权后使用 BGE-M3 远程 `/embeddings`，配置维度 1024。验证批次长度、索引对齐、非零范数与有限元素。查询和文档分别固定预处理，拒绝模型漂移导致的向量混用。先用 float32 精确余弦作小集参照，再核验 Milvus COSINE 的排序与过滤。写入版本化 collection，以 chunk_id 为主键，检索只返回 ID 与距离，按同版表复原证据。逐题协议需检索前隔离候选，禁用全局 Top K 后过滤。
+- **Hybrid**。同一 Query 和范围并行召回，每路先按 chunk 身份去重再连续排名。`RRF(c) = Σ 1/(k + rank_r(c))`，rank 从 1 起，缺席贡献零，k 初值 60。先保留每路记录再合并，分数相同比较 chunk_id。多跳只在同一查询内融分，跨跳按覆盖与来源累积，不直接比较不相容的分值。
+- **Reranker**。候选 Cross-Encoder 为 BGE reranker v2 m3 的远程 `/rerank`。按发送顺序固定标题和正文，校验返回索引不重复、不越界、个数符合 top_n、分数有限。高分优先，同分按融合次序。返回子集要记录未评分项。重排分不可直接视作证据充分概率。正式对照中单路错误标失败，探索模式允许事先声明的降级并分组，不能冒充完整路径。
+- **生成**。1A 的 A08 Mock 用固定输入映射产生可追踪测试输出，不读取标签。1B 仅在授权后验证独立 `RAG_LLM_*` 的结构化输出、用量、上下文长度、计价和数据条款。兼容 API 优先，合规自部署为备选，需另核实硬件和权重许可。任何切换均需审批和新版本。Coding Plan 仅限交互编程，绝不作为候选回退。适配层按 [AGENTS](../AGENTS.md) 实施用途隔离，业务模块不硬编码端点、名称和密钥。
+
+## 4. 执行策略与状态机
+
+### 最小路径
+
+1A 先做离线 `QuestionInput → BM25 → ranked_chunks → retrieval_metrics`。另一路以同一上下文走 Mock、解析与导出，不计入真实质量。1B 的 E1 每题一次检索，将固定数量的候选按排名装入统一上限内，保留原句标记。模型返回短答案及支持句短 ID，解析后查可见表形成 Prediction。只做引用结构和来源校验，不提前引入语义反馈。无候选、解析失败和无效引用按预定协议记录，不能用标准答案填补。
+
+### 多跳与 LangGraph
+
+Phase 3 先用顺序调度器实现固定策略，Phase 4 将可复用节点装入 StateGraph。状态只含可序列化的事实、决策和资源计数，不保存模型私有推理。大对象按 ID 引用。
+
+| 状态组 | 字段与更新约定 |
+|---|---|
+| 范围与路由 | run_id、sample_id、scope、question、predicted_complexity、route、policy_version。复杂度来自输入与运行信号，禁用标准类型 |
+| 计划 | current_query、entities、subquestions、dependencies、pending、completed、visited_queries、hop。子任务需唯一、无环，已完成节点不可重复扣费 |
+| 证据 | ranked_ids、seen_chunks、evidence_by_id、coverage_by_subquestion、conflicts、sufficiency、missing_slots、context_ids。按 ID 合并来源并保留轮次 |
+| 限额 | deadline、attempts_by_service、tokens_used、cost_reserved、remaining_budget、max_hops、tool_calls、stagnation。账本单点原子更新，不能用并行分支覆盖计数 |
+| 结果 | answer、citations、verification、status、stop_reason、error_code。终态只写一次，日志不含敏感原文 |
+
+节点返回局部更新。并行证据采用按 ID 幂等合并与稳定排序，计划和终态由调度节点单写。每条执行边先检查取消、截止时间、剩余调用与费用；超限、不可恢复异常直接进入 `finalize → END`。
+
+| 节点 | 条件与去向 |
+|---|---|
+| `start → route` | 固定实验绕过分类。自适应按实体、关系、比较线索和依赖判断。协议明确允许且任务仅需输入信息才走 direct → generate，普通 HotpotQA 要求检索。简单任务走 retrieve，多跳走 plan |
+| `plan → next_query` | 拆出独立或依赖子问题，独立项可限并发，依赖项需从已取证的实体填槽并记录来源。改写保留原实体、否定与约束，失败记录并按预设退回原查询。环、无可执行节点进受控终态 |
+| `retrieve → merge` | 路由选择检索栈，累积去重候选及新证据。查询指纹含规范化查询、范围与策略。重复查询先跳过，连续无新增或队列空则停止扩展，记录原因 |
+| `dispatch` | E5 按固定计划执行，E6 按已选路径和未完成依赖继续，结束后 pack。E7 在检索后进入 grade。提前停止不能被当作完整执行所有轮次 |
+| `grade → supplement / pack / abstain` | 逐子问题评相关性、实体一致性、支持、矛盾和缺口，记录对应证据。缺口可补且有预算时只针对缺口生成新查询，回 retrieve。已充分进 pack，证据不足且无可行补检则拒答 |
+| `pack → generate → verify` | 基线按排名装入，E7 按第 5 节治理。输出结构校验始终开启。E7 再做主张级验证，失败时仅在有新线索及预算时回补检并重新构建上下文，否则拒答。通过或无需语义验证则 finalize |
+
+将正常规划轮数与不可突破的安全上限分开。E5 默认两轮，E6 单轮或有界多轮，E7 可追加补检，候选上限见[实验计划](EVALUATION_PLAN.md)。图 recursion_limit 是最后一道保护，另限制节点步数、补检次数、工具次数和单次超时。真实超时、硬预算耗尽或图异常一律记录系统终止，不伪装为主动拒答。恢复时先核验状态版本及账本，再从无副作用边界继续。
+
+## 5. 上下文与证据反馈
+
+先保留系统消息、工具 schema、问题、输出及安全余量，剩余为证据预算。按模型 tokenizer 计入标题、句子编号标记与分隔符；不支持时采用经校验的保守上界并标记估算。所有实验有硬上限，治理只改变内部选择。
+
+1. 对可见原句去重，保留同文的不同可见文档 ID，原始来源关系仅在追溯侧保留。按相关性、覆盖未解决子问题和新实体的增益选择句组。优先每个必要子问题的最小支持与跨跳桥接句，再按单位 Token 增益补上下文。保留反证，不用重复出现次数代替独立支持。
+2. 记录选择前后句 ID、拒选原因、各子问题覆盖和实际 Token。若最小支持集不能装入，报告缺口，不能只截断后宣称充分。实验侧比较压缩前后完整证据保留、Joint F1 和费用。
+3. grade 产生 supported、insufficient、conflict 或 unknown 及对应句 ID。检查所有依赖、桥接实体、关系、时间和否定。冲突优先独立来源补证，不能解决则拒答。verify 将答案拆为可核对主张，校验引用存在、实际入模、源句一致以及语义支持。规则与模型意见分别记录，不能只依据生成模型自评。以官方支持事实、受控变体和盲审校准。
+4. 结构错误、无效来源与语义不支持分开统计。无效来源绝不作为有效引用展示。因证据不足的主动拒答要求显式原因，不能靠答案为空推断。
+
+## 6. 工具、服务与故障边界
+
+Phase 6 先将 `retrieve_evidence(query, strategy, top_k)` 和 `answer_question(question)` 作为应用入口，策略枚举 bm25、dense、hybrid。重排与验证为内部函数，确有独立消费者时再开放。多跳控制器不得递归调用自身。Function Calling 由模型提出工具和参数，控制器验证名称、schema、Top K、权限与预算，按 call_id 回填可见证据或结构化错误，再决定是否继续。MCP 仅公布经筛选的工具及类型，FastAPI 的候选 POST /retrieve 和 /answer 共用业务入口，不能从外部指定密钥、文件、任意 URL 或越权索引。
+
+- asyncio 按服务设置 semaphore、速率桶、有限队列和取消传播。CPU 检索放到受限工作池。禁止 SDK 和调度器多层重试。仅对确认可安全重试的网络瞬断、429 或部分 5xx 按 Retry-After 或退避加抖动，重试次数和时间均受总限额约束。
+- 每次请求先原子预留次数、最坏 Token 和费用，再发出，收到响应按实际用量结算。鉴权、配置、schema、向量维度和永久性错误不重试。计费状态不明时冻结占额、记 pending，核账前不自动重发。批量失败达到预设阈值时停止派发，其余题标未执行并保留。
+- 记录 trace_id、stage、attempt_id、耗时、版本、缓存状态与脱敏原因码。服务端区分非法输入、限流、上游错误、超时与正常拒答。断路或降级需显式标记，正式实验禁静默替代。
+
+## 7. 缓存、持久化与重建
+
+缓存分区使用类型、schema、权限域和实现版本，规范序列化后取摘要，输入数组不可排序重排。仅保存必要的受控数据，认证信息永不参与键值或日志。涉及证据的读取都必须通过 scope 校验，离线回放只读。以下测试随对应缓存引入，均属 P0。
+
+| 分区 | 键的其余必要材料 | 失效与隔离测试 |
+|---|---|---|
+| Embedding | 服务商、端点身份、模型版本、角色、原文、预处理、维度、归一化 | 同文换角色、版本或预处理必失效。仅等价文本向量可共享，是否可检索仍由变体索引决定 |
+| Retrieval | 实际 Query、协议与作用域、语料/索引版本、variant、策略、过滤器、各路 K、融合参数和依赖模型 | 同题 BM25 与 hybrid 分离。改变文档、索引或 K 分别失效，删句后旧候选不可见 |
+| Reranker | Query、同版 scope、完整有序候选 ID 与实际发送文本、截断、模型版本、参数及 top_n | 相同候选换序、改一段文本或换模型必须重算并验证索引回映 |
+| LLM | 服务/模型版本、完整实际请求正文含最终 Prompt、上下文顺序、工具与 schema、消息、生成参数、scope 与变体、实验配置摘要 | 改提示、温度或工具即失效。完整 → 删除 → 恢复分别检查输入和引用，绝不从完整场景取删除场景答案 |
+| Experiment Result | 样本 ID、输入摘要、数据与划分、语料、索引、变体、完整解析配置、Prompt、模型、实现提交与锁、重复试次 | 只供同一运行续跑或显式回放。变消融、实现或随机种子须拒绝续接。不同 run 不复用最终预测 |
+
+- 模型版本不可固定时记录 provider、model_id、可得指纹、UTC 时间和运行批次。默认不跨批重用不透明版本结果，漂移新建命名空间。缓存可重放旧输出，不能保证在线再生成一致。错误与不完整写入不作为命中。冷跑、热跑、回放分别断言查找数、命中数、真实请求和账单一致。
+- 代码仓库外配置 `data_root`。建议 `raw/<revision>` 存授权文件、来源和校验清单，`splits/` 存 ID，`corpora/<version>` 存原句、映射与切片，`indices/<version>` 存索引描述与向量分片，`cache/<kind>` 存可删除中间结果，`runs/<run_id>` 存清单、逐题事件、预测与指标。原始快照、gold、来源侧表和划分关联清单隔离存放，推理进程只挂载获准的投影视图。数据不可默认跨实例持久化。
+- 分片先写临时文件，校验数量、范围和摘要后原子发布。单写者维护 SQLite 账本或等价事务记录，幂等键为 run/sample/stage/attempt。索引构建校验主键、总数与抽查召回，再切换只读版本。新增分片按校验清单复用，BM25 的全局 IDF 随语料重算。中断后隔离未完成写入，禁止按文件存在性跳过已变配置。
+- 原始 float32 向量约 `N × 1024 × 4` 字节，10 万条约 391 MiB，未含元数据、索引、备份和构建峰值。按本次 4 核配额、32 GiB 上限、约 60 GiB 可用盘，先小规模精确检索测内存与磁盘峰值。Lite 候选用本地文件，适合单进程开发，验证平台、索引和过滤支持；Standalone 候选用固定镜像和 Compose 卷持久化数据、元数据与对象存储，验证拉取、健康、重启和一致快照恢复。资源不足用精确矩阵对照并注明后端，不能声称 Milvus/ANN 已通过。FullWiki 先测样本外推、保留重建空间，再决定是否另配资源。
+- 实例丢失后从已批准的持久存储取回代码版本、锁、清单和受限产物；核验权限、校验和、环境与服务版本。按固定来源重新取得缺失数据，恢复原句、分块及向量，重建索引或恢复一致备份，抽查稳定 ID 与样例排名。重新核对成本和未决调用，仅在配置一致时续跑。缺少向量需重新审批付费构建，缺少原预测不能冒充回放；无法恢复则标记不可复现。
