@@ -47,7 +47,7 @@ Python 3.12 与 uv 是首选起点，以锁文件和干净环境验证依赖。�
 
 ### 2.1 第一批固定数据源与审计
 
-A01–A03 以[既有上游记录](UPSTREAM_ANALYSIS.md)为依据。以下是待实际验证的契约。此前只核对过元数据和实时样例结构，首行、目录或 HEAD 响应均不能代替真实分片验收。
+A01–A03 以[既有上游记录](UPSTREAM_ANALYSIS.md)为依据。以下为固定契约。实际复验记录见 [PROGRESS](PROGRESS.md)，首行、目录或 HEAD 响应均不能代替真实分片验收。
 
 | 字段 | 固定预期 |
 |---|---|
@@ -71,6 +71,22 @@ A02 将官方 JSON 的 `_id` 与 Parquet 的 `id` 映射为同一非空字符串
 | 正常 | 跨题同标题而正文不同，保留为不同文档 |
 
 物理身份使用固定快照标识、分片名和原始零基行号，先绑定再变换顺序。即使没有问题 ID 也能定位。文件可安全解析时尽量全量审计，包括隔离区内可解析但不合格的文件。先收集每行所有原因，再按 ID 标记**所有**冲突行，不能只保留首条。每个原因按涉及的物理记录分别计数，多错行在 ERROR 总数只算一次。仅 WARNING 的行计入通过。核对 `实际物理记录数 = 通过记录数 + ERROR 记录数`，不把文件级错误算入。无法读全时标明审计不完整。未解决 ERROR 或审计不完整时禁止发布正式划分，不按通过子集偷偷缩小分母。
+
+#### 唯一获批的异常隔离
+
+可信构建程序只接受本次执行授权第 3 节的组合。独立信任依据为 `contracts.py` 的 `APPROVED_POLICY`，值为 `quarantine-v1` 和 `b47ebe571bf9225b223e2fe30d4e425821b47b3751d7ab8f794ff95c9d8f48be`。候选载荷在 [policies/quarantine-v1.json](../policies/quarantine-v1.json)。审批来源、证据和实施结果单列于 [PROGRESS](PROGRESS.md)，变更批准组合须重新授权。
+
+1. 从原始 UTF-8 JSON 拒绝重复键、非有限值、浮点数、类型转换和非对象。键集必须恰好包含 policy_version、dataset、dataset_revision、config、split、snapshot_digest、sample_id、error_code、decision 九个字符串以及 sent_id、sentence_count、expected_error_records、expected_error_events 四个严格整数。布尔值不算整数。按第 2.3 节的 H 计算政策摘要，版本和摘要均需与独立常量相符。参数只指定候选文件，文件自报、环境变量、普通配置无权授予批准。
+2. 对固定 labeled 来源重验字节、SHA-256、来源清单、嵌套 schema、实际行数和物理行覆盖。逐次保留 ERROR 事件，然后按物理行归并错误码。只接受批准身份唯一匹配的一行一次 SENT_ID_OUT_OF_BOUNDS，原始样本 ID 重新派生身份，原始标题唯一命中，5 句原文对应非法编号 902。不得以行号、错误类别或总数代替事件核验。异常消失、增加、同码重复或任一不符均拒绝发布和复用。
+3. 严格审计保留原始 ERROR、WARNING、标签及非零退出码。唯一决定 `exclude_from_eligibility` 只改变准入。无政策或验证失败时保留全部未解决 ERROR。审计不完整时计数未知。审计完成须同时满足以下三式，只有未解决数为零、授权精确匹配且无其他阻塞时才进入正式冻结检查。
+
+```text
+total_records = valid_records + error_records
+error_records = approved_quarantined_records + unresolved_error_records
+total_records = eligible_records + approved_quarantined_records + unresolved_error_records
+```
+
+WARNING 单独计数，仅有 WARNING 的行仍属于 valid_records。当前只隔离错误行，eligible_records 表示合法候选数，不能用它单独判定已获批准或成功冻结。
 
 ### 2.2 三层数据视图
 
@@ -112,6 +128,18 @@ A02 将官方 JSON 的 `_id` 与 Parquet 的 `id` 映射为同一非空字符串
 | `manifest_digest` | H 的对象含 `version=manifest-v1`、dataset、revision、config、split、file、mode、`schema_version=hotpot-v1`、identity_version、expected_size_bytes、expected_rows、expected_sha256 及以上四项同名摘要字段。仅对完整数据清单计算，独立于后续实验运行清单 |
 
 所有摘要排除自身字段。时间戳、下载时间、执行耗时、本地绝对路径、临时目录及其他易变量另存运行记录。打乱内存遍历顺序不改变源文件、稳定身份或确定性摘要。在内存中合法改变标签，仅 `gold_digest` 与依赖它的 `manifest_digest` 应变，重新写出不同文件字节时还会改变对应快照摘要。纯内存操作不改变磁盘 `snapshot_digest`。两种情况下 sample_id、无标签内容、分组和划分均应保持一致，合成变体不能覆盖冻结清单。
+
+#### 正式清单 manifest-v2
+
+保留 manifest-v1 与历史诊断。正式路径将原始文件、无标签内容和标签三个摘要的计算范围固定为全量 7,405 条，包括原始越界记录。划分摘要沿用 split-v1 结构，输入仅来自重新核验的准入集合。
+
+- `quarantine_policy_digest` 为获批的完整 13 字段政策对象的 H，不加入摘要、审批元信息或末尾换行。
+- `eligibility_digest` 先拒绝重复 ID，再计算 `H({"version":"eligibility-v1","sample_ids":[...]})`。数组按稳定 sample_id 字典序升序，顺序不受物理遍历影响。
+- `manifest_digest` 为清单中 manifest 对象的 H，保留 v1 必需字段，version 改为 manifest-v2，新增 policy_version、上述两项摘要、admission（审计及准入统计）、counts（各集合实得数）及 task（完整输入）。排除自摘要、路径、运行环境和时间。文件级校验表另列，不能自行授信。
+
+正式目录使用 `frozen/<revision>/<H(task)>`。task 包含固定来源、模式、快照摘要、schema、身份、政策及摘要、清单与准入规则版本、规范化及 Unicode 数据版本、gram 长度、阈值、分组、排序、分配规则、集合顺序、目标和种子。Unicode 数据版本决定规范化语义。不得以输出成员或结果摘要另建目录规避冲突。
+
+同一文件系统临时目录写完后，核验完整文件集合、规范字节、实际摘要和成员关系，再以 Linux 原子不覆盖重命名发布。已有同一任务时，先从源文件和候选政策完整复算预期结果，再逐文件核验。缺件、额外文件、链接、篡改、同步伪造自报摘要均阻塞并保留现场。日志与审计证据单独保存。读取也须重新验证，验证失败不得退回诊断目录。可信构建边界仅返回已核验的 Smoke 或 Development 问题或独立文档投影。Final、Reserve、隔离记录和标签映射均不对开发入口开放。
 
 ### 2.4 文档身份和证据往返
 

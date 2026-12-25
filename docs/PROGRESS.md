@@ -1,8 +1,119 @@
 # 进度与交接
 
-**2026-12-25 UTC · Phase 0 最终修订已完成，等待人工审核。尚未进入 Phase 1A。** 依据主任务书第 1–13 章、最终补充第 14 章及本轮人工修订指令。新会话先读 [AGENTS](../AGENTS.md)，再核对本记录和 [TASKS](TASKS.md)。
+**Phase 1A 第一批受控复验通过，等待人工代码审核与单独持久化授权。** 仍在 `feat/phase1a-data`，HEAD 为 `d1653923ea2adc8ea1d01bb7d514f653aca37123`。接手时 3 个已修改文件、19 个未跟踪文件均在，暂存区为空。未提交、推送、创建 PR 或进入 A04。
 
-## 最终修订交接
+## 受控隔离与重新验收
+
+批准来源为项目负责人本轮发出的《DeepRAG · Phase 1A 第一批受控隔离与重新验收》第 1、3 节。授权仅适用于 `quarantine-v1` 及下表政策摘要。实施前已按授权原文独立复算，再由独立常量核验候选文件。专项审核中，固定 HF 分片的原始列与加载器均确认一个标题唯一匹配的越界事件。[Issue #47](https://github.com/hotpotqa/hotpot/issues/47) 与 [Issue #2 的开发集评论](https://github.com/hotpotqa/hotpot/issues/2#issuecomment-463211990) 提供交叉证据，没有确认正确替代标签。保留原文、所有标签及 ERROR，仅变更正式准入资格。未读取历史诊断清单成员。
+
+| 任务 | 状态 | 本轮实测 |
+|---|---|---|
+| A01 | PASS | 复用固定 HF validation 分片，来源清单、27,452,575 字节、SHA-256、schema、7,405 行和禁网复读通过。原锁离线复建，无新增依赖 |
+| A02 | PASS | 7,405 = 7,404 合法 + 1 ERROR，合法中有 49 条空句警告。1 条物理记录、1 次错误事件。严格路径隔离 0、未解决 1。授权路径隔离 1、未解决 0。两者候选数均为 7,404 |
+| A03 | PASS | 从准入集合独立重新分组，正式发布后再次重验并原样复用。9 个文件内容、时间戳和 inode 保持不变。正式分母仅供后续一致配对，未评测效果 |
+
+按 [README](../README.md) 运行。verify 返回 0，audit 返回 1，无政策 split 在首次发布前和发布后均返回 1。显式传入政策的 split 两次均为 0，先 published 后 reused。任务身份由输入决定，正式清单在仓库外 `/workspace/deeprag-data/frozen/1908d6afbbead072334abe2965f91bd2709910ab/fccf7d0d19829d0cb7bae388624a633e5551f373933b44f0961011a3bfa070e7/manifest.json`。审计和运行记录另存于 `trusted/<revision>/revalidation-v2/`。
+
+种子 42、阈值 17/20。候选对 18,388，精确计算 5,148 次，精确重复组和近重复匹配均为 0，7,404 个单例分量，无传递合并和大组告警。分组耗时首次 2.258 秒、复用时 1.267 秒。Smoke 20、Development 100、Final 500、Reserve 6,784，目标偏差为零。集合间样本和组交集均为零，隔离混入为零，按 ID 验证并集等于 7,404 个准入 ID。Final 保持封存。不得将受控子集评测称为完整官方验证集成绩。
+
+### 实测摘要
+
+前三项对全部 7,405 条原始数据独立重算，与历史值一致。后续字段按 [DESIGN](DESIGN.md) 的正式范围计算。
+
+| 字段 | SHA-256 |
+|---|---|
+| snapshot_digest | `c20b638ca82b21d04fe12e14ff417ad05153d4d215a65de54497fca4e972f7c6` |
+| unlabeled_content_digest | `c2d68029b03d653a5b28b221a0468cb9dfcc9e1bd6034845a08d8d818dd46bf4` |
+| gold_digest | `36cf9403c76b0095b5f402189353ecafbcae47f269d013b4113ee3a5ed261710` |
+| split_identity_digest | `d3a3a287ed5c6e988556b7fb59abf99b8b1e1496fbfb5493109e8616eb798cc7` |
+| manifest_digest | `ffb90e0b10135d586745172625e6e5b63f3f2726a3d82c1a84ac1c0005bc69ff` |
+| quarantine_policy_digest | `b47ebe571bf9225b223e2fe30d4e425821b47b3751d7ab8f794ff95c9d8f48be` |
+| eligibility_digest | `1f9b288476ef2786227530338ce4d428fd643103f734f36bcb7dc4996f8457f1` |
+
+### 复验方法与可追溯证据
+
+在 README 的子 Shell 环境中，复用原有 uv 缓存，另建虚拟环境。Python 3.12.14、uv 0.13.9、PyArrow 25.0.1、pytest 9.2.0。uv 离线限制包管理，pytest 另在应用层禁止连接和 DNS。实际命令如下。
+
+```bash
+export TMPDIR="$(mktemp -d /tmp/deeprag-retest.XXXXXXXX)"
+export UV_PROJECT_ENVIRONMENT="$TMPDIR/venv"
+uv sync --locked --no-build --offline --link-mode=copy
+uv run --locked --offline pytest tests --data-root="$DEEPRAG_DATA_ROOT" --tb=short --durations=8 -p no:cacheprovider
+```
+
+共收集 50 项，纯合成 33、只取真实异常身份的受控内存变体 11、真实分片 6，全部通过，失败、错误、跳过均为 0，耗时 104.97 秒。受控变体与真实分片均需提供数据目录，不能把 17 项全部当作真实端到端测试。项目 [T01–T20](TASKS.md) 复验依据如下。
+
+| 仓库外证据，均在 `/workspace/deeprag-data/acceptance/controlled-v2/` 下 | 验证范围 |
+|---|---|
+| `verify.json`、`full-snapshot.json`、`suite-1798208716.log` | T01–T06、T09、T17。另见 test_snapshot、test_hotpotqa、test_real |
+| `strict-audit.json`、`strict-split.json`、`strict-after.json`、`exits.log` | T07、T20。原始 ERROR 语义、政策缺失与三式守恒，另见 test_admission |
+| `first.json`、`repeat.json`、`check.json`、`tree-before.txt`、`tree-after.txt` | T10–T14、T18–T19。独立复算七摘要、四集合核对与原样复用。冲突、中断、其他种子仅在隔离副本测试，政策跨版本用合成输入。另见 test_real、test_splits |
+| `read.json`、`rejection.json`、测试日志 | T08、T15–T16。开发投影合法读取、封存及隔离访问拒绝、诊断无回退、伪造政策与标签扰动。另见 test_isolation、test_quarantine、test_admission |
+
+本轮只做数据构建和验收，模型调用 0 次，未读取模型密钥，未改动云端配置。完成工作区、暂存区、未跟踪文件和敏感模式核对。产物均在仓库外，未将真实数据或测试日志加入 Git。文件与接口层防护已经复验，操作系统独立挂载和后续检索隔离尚未实施。
+
+## 首次开发与诊断记录（历史）
+
+**2026-12-25 UTC · Phase 1A 第一批未通过，等待人工处理数据异常。** [PR #1](https://github.com/Anpunph/DeepRAG/pull/1) 已由用户合并。远端 main 和合并记录均指向 `d1653923ea2adc8ea1d01bb7d514f653aca37123`，与文档分支的文件树相同。七份设计文档逐项一致。以此建立本地分支 `feat/phase1a-data`，开始前无已有改动。本批代码、测试与文档尚未提交或推送。
+
+### A01–A03 首次结果（已由受控复验更新）
+
+| 任务 | 状态 | 实测和边界 |
+|---|---|---|
+| A01 固定快照 | PASS | 核对上游许可 CC BY-SA 4.0、路径、大小和 LFS OID。HTTPS 从 huggingface.co 跳转至 us.aws.cdn.hf.co，仅下载一次 validation 分片。实际 27,452,575 字节，嵌套 schema 及 7,405 行通过，断网可复读 |
+| A02 结构审计 | PARTIAL | 7,405 = 7,404 通过 + 1 ERROR。通过行含 49 条 EMPTY_SENTENCE 警告，保留原始零基句子编号。独立列式检查 18,005 条支持事实，确认 1 条 SENT_ID_OUT_OF_BOUNDS。无文件级故障。双格式、三视图及标签扰动在合成数据上验证 |
+| A03 分组与划分 | PARTIAL | 只发布受限诊断。正式入口返回 UNRESOLVED_RECORD_ERRORS，正式冻结 BLOCKED。真实样本没有对开发入口开放，未进行效果评测 |
+
+**当时首个未决事项**是人工审核越界标注，决定是否授权有来源依据、可独立追溯的纠错方案。当前快照、标签和契约均保持原样，未剔除异常行或把它改为无标签。未获决定前不发布正式清单，A04 无法开始。
+
+### 数据与复现
+
+- `hotpotqa/hotpot_qa` 的 `1908d6afbbead072334abe2965f91bd2709910ab`，`distractor/validation-00000-of-00001.parquet`，固定 labeled。仓库外的 `/workspace/deeprag-data/trusted/<revision>/` 下，`distractor/source.json` 和 `acquisition.json` 记录来源与获取信息，`audit.json` 记录逐行状态和原因，`diagnostics/seed-42/manifest.json` 保存诊断分组和顺序，`runs/` 保存耗时。诊断记录不作为正式清单。切换环境后应按 [README](../README.md) 复建并重新核验。
+- 已执行 README 中的 `fetch`、`verify`、`audit`、`diagnose` 和 `split`。首次通过同一 `acquire` 函数下载，之后 `fetch` 复验并复用。当前 `audit` 和 `split` 均返回 1，其余返回 0。仅在可信构建路径处理全量数据，诊断保留全部 7,405 行，包括那条结构可读但证据越界的原始记录。未生成真实开发视图或 Final 评测包。
+- 规范化采用 Unicode 15.0.0、NFKC、casefold、标点转空格与合并空白。问题字符 5-gram 集合的 Jaccard 阈值为 17/20。前缀索引得到 18,393 个候选对，长度剪枝后进行 5,149 次精确计算。精确重复组和近重复匹配均为 0。连通分量共 7,405 个，每组 1 条，无传递合并或大组警告。实现以超过最小目标 20 条作为大组预警条件。该方法不能排除所有语义重复。
+- 另以相同规范化规则在真实问题上做无剪枝复核，为每个 5-gram 分配唯一整数，对所有 27,413,310 个无序对逐一检查文本相等和集合交并比。用时 114.179 秒，精确与近重复匹配均为 0，与优化结果一致。汇总见仓库外的 `/workspace/deeprag-data/acceptance/all-pairs.json`。
+- 种子 42 的分组耗时首次 2.843 秒，复跑 5.357 秒。Smoke 20、Development 100、Final 500、Reserve 6,785，诊断样本与组分别互斥且覆盖完整。种子 43 使用单独目录，种子 42 的确定性结果保持一致。时间和路径不参与摘要。
+
+### 诊断摘要
+
+按 [DESIGN 第 2.3 节](DESIGN.md) 计算。版本为 `hotpot-v1`、`sample-v1`、`content-v1`、`gold-v1`、`group-v1`、`split-v1`、`manifest-v1`。以下记录使用种子 42，标签摘要包含未修正的原标注。
+
+| 字段 | SHA-256 |
+|---|---|
+| snapshot_digest | `c20b638ca82b21d04fe12e14ff417ad05153d4d215a65de54497fca4e972f7c6` |
+| unlabeled_content_digest | `c2d68029b03d653a5b28b221a0468cb9dfcc9e1bd6034845a08d8d818dd46bf4` |
+| gold_digest | `36cf9403c76b0095b5f402189353ecafbcae47f269d013b4113ee3a5ed261710` |
+| split_identity_digest | `9165c3d034e427402a0de05063f17fa6fc06af2bfc3244468ecfb45f577034f7` |
+| manifest_digest | `8dd7724742db907cd64505daaf7f086830c49f9d12033518e7f801e88b965f15` |
+
+### 验收证据
+
+Python 3.12.14、uv 0.13.9、Git 2.56.1。Linux 实际安装 PyArrow 25.0.1、pytest 9.2.0、iniconfig 2.3.1、packaging 26.4、pluggy 1.7.0 和 Pygments 2.21.1。锁文件还包含 Windows 条件依赖 colorama。用例与 [T01–T20](TASKS.md) 多对多对应。
+
+| 证据 | 覆盖范围 |
+|---|---|
+| `tests/test_real.py` | T01–T07、T10–T15、T18、T20。真实断网解析、损坏副本、审计守恒、拒绝冻结及全量诊断复跑 |
+| `tests/test_snapshot.py` | T04、T05、T16。模拟中断、并发合法文件、错误 schema、重定向和目录限制 |
+| `tests/test_hotpotqa.py` | T07、T09、T20。合成双格式语义、必需标签、重复 ID 全部冲突行、结构错误及警告 |
+| `tests/test_isolation.py` | T08、T12–T15。标签扰动、只读投影、合成版本保护和拒绝越权。未验证操作系统级独立挂载或共享检索池 |
+| `tests/test_splits.py` | T10–T13、T18、T19。朴素对照、等号、短文本、传递合并、整组顺延、空集及完整性 |
+
+### 离线复建与检查
+
+在 README 所列环境变量和外部数据根目录下执行以下命令。首次并行测试因 pytest 临时目录清理冲突，出现 1 个失败、6 个初始化错误。已移除共享清理配置，将真实分片测试副本放入独立临时目录，另建全新环境完成复验。
+
+```bash
+export TMPDIR="$(mktemp -d /tmp/deeprag-offline.XXXXXXXX)"
+export UV_PROJECT_ENVIRONMENT="$TMPDIR/venv"
+uv sync --locked --no-build --offline --link-mode=copy
+uv run --locked --offline python --version
+uv run --locked --offline pytest tests --tb=short --data-root="$DEEPRAG_DATA_ROOT" --durations=4
+```
+
+- T17 使用已缓存的锁定依赖离线复建。收集 32，合成 29、真实分片 3，全部通过，失败、错误和跳过均为 0，总耗时 105.36 秒。测试期间禁止 Python socket 连接和域名解析。日志在仓库外的 `/workspace/deeprag-data/acceptance/clean-pytest.log`。数据质量阻塞仍然存在。
+- T16 检查工作区、暂存区、未跟踪文件内容和锁文件下载地址。模型调用 0 次，未读取真实模型凭据，未修改云端配置。变更限 README、TASKS、PROGRESS、最小工程、数据模块和自动化测试。原始分片、标签、清单、虚拟环境和缓存均未进入 Git。当前未暂存、未提交、未推送、未新建 PR。
+
+## Phase 0 最终修订交接（历史）
 
 - 本轮开始时七份文档均存在。`work` 分支 HEAD 与本地 `origin/main` 均为 `d0dc0b781091bf14878e8e6b9c2fc81b8ea1bb9f`。README 已修改，其余六份未跟踪，暂存区为空。本轮沿用原稿，保留上游调研文档不变，修订其余六份。成果仅在当前工作区，尚未提交或推送到 GitHub。
 - 已更新阶段授权与业务模型隔离。[DESIGN](DESIGN.md) 固化第一批范围、数据视图、审计、身份及摘要。[EVALUATION_PLAN](EVALUATION_PLAN.md) 明确重复分组、四集合分配、Final 封存、ANN 条件与单人审核规则。[TASKS](TASKS.md) 列出 A01–A03 及 T01–T20，全部 `NOT RUN`。
@@ -26,10 +137,8 @@
 
 | 时点 | 尚需确认 | 处理方式 |
 |---|---|---|
-| 1A | 固定分片可达性、许可、完整性与真实数据是否符合契约，评分脚本依赖 | A01 核实来源及真实分片，A02 全量审计，A07 核对官方手算样例。不可达或有契约差异时报告并等待决策，不自行换源或降级 |
+| 1A | 唯一异常已获批隔离且冻结已复验，评分脚本依赖仍待验证 | 等待人工代码审核和单独持久化授权。A07 另行核对官方手算样例 |
 | 1B 前 | 用户决定合规业务服务、允许发送的数据、价格和调用上限 | 独立 RAG_LLM 配置，核实问答及自动评测授权后才做 B03。遵守 [Kimi 使用规范](https://www.kimi.com/help/kimi-code/community-guidelines)，不借用 Coding Plan。未定不阻塞 1A |
 | 2 | 向量/重排费用与版本、Milvus 形态、跨实例存储 | 经批准小批对齐精确检索、测试分片恢复、镜像和重启。条件不足保留精确基线，按规模与资源决定是否延期 ANN |
 | 3–5 | 固定与自适应路径是否有效，拒答和证据阈值 | 在开发集和独立挑战集验证成本、覆盖与误拒，再冻结配置。优先双人，单人记录依据和偏差，未决项单列 |
 | 6–7 | 服务与工具版本、最终样本规模、批量预算及扩展实验 | 核对发行版和契约，复核 FlashRAG 排序与 CUDA 依赖。用户批准运行清单及费用后才解封 Final；P2 可推迟 |
-
-**下一步由用户审核本轮文档并明确授权范围。** 如批准 Phase 1A 第一批，先做 A01 的最小工程、依赖锁及固定分片验证。A02、A03 按前置条件推进，A04 及之后的任务不在第一批范围。当前停止等待审核。
