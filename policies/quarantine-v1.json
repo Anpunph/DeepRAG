@@ -1,0 +1,15 @@
+{
+  "policy_version": "quarantine-v1",
+  "dataset": "hotpotqa/hotpot_qa",
+  "dataset_revision": "1908d6afbbead072334abe2965f91bd2709910ab",
+  "config": "distractor",
+  "split": "validation",
+  "snapshot_digest": "c20b638ca82b21d04fe12e14ff417ad05153d4d215a65de54497fca4e972f7c6",
+  "sample_id": "64356f68c040465cf7aea2fb5ed714ce675e8b5022d845a3fd6eff99f4f3174b",
+  "error_code": "SENT_ID_OUT_OF_BOUNDS",
+  "sent_id": 902,
+  "sentence_count": 5,
+  "expected_error_records": 1,
+  "expected_error_events": 1,
+  "decision": "exclude_from_eligibility"
+}
