@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
+from deeprag.config import SETTINGS
 from deeprag.retrieval.chunks import SEGMENTATION, WINDOW, Chunk, document_id, windows
 
 from .build import _prepare, audit_snapshot
@@ -17,7 +18,8 @@ APPROVED_MANIFEST = "ffb90e0b10135d586745172625e6e5b63f3f2726a3d82c1a84ac1c0005b
 SIZES = {"Smoke": 20, "Development": 100}
 PROTOCOLS = ("Distractor", "Pooled")
 RULES = {"segmentation": SEGMENTATION, "dedup": "exact-title-ordered-sentences-v1",
-         "window": WINDOW, "size": 3, "overlap": 0, "variant": "original"}
+         "window": WINDOW, "size": SETTINGS.chunking.sentences_per_chunk,
+         "overlap": SETTINGS.chunking.overlap, "variant": "original"}
 
 
 @dataclass(frozen=True)
@@ -33,7 +35,7 @@ def verified_inputs(root: Path, policy: Path) -> tuple[dict, dict]:
     """Recompute the A03 tree once. Only export the two allowed views and their private facts."""
     state = {}
     audit = audit_snapshot(root, state, save=False)
-    target, plan, files, _ = _prepare(root, audit, policy, 42, state)
+    target, plan, files, _ = _prepare(root, audit, policy, SETTINGS.experiment.seed, state)
     if plan["manifest_digest"] != APPROVED_MANIFEST:
         raise DataError("UNAPPROVED_MANIFEST")
     verify_tree(target, files)
@@ -97,7 +99,8 @@ class Corpus:
 
 
 def build_scope(partition: str, protocol: str, items: list[Item], *,
-                overlap: int = 0, hidden: dict[str, frozenset[int]] | None = None) -> Corpus:
+                overlap: int = SETTINGS.chunking.overlap,
+                hidden: dict[str, frozenset[int]] | None = None) -> Corpus:
     if partition not in SIZES or protocol not in PROTOCOLS:
         raise DataError("ACCESS_DENIED")
     if any(x.partition != partition for x in items):

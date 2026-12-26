@@ -5,6 +5,7 @@ import math
 import time
 from pathlib import Path
 
+from deeprag.config import SETTINGS
 from deeprag.data.build import frozen_path
 from deeprag.data.contracts import DataError, digest, write_json
 from deeprag.evaluation.hotpot import FIELDS, TOLERANCE, diagnose, execute, export
@@ -118,12 +119,12 @@ def score(root: Path, ledger: Ledger, bundle: dict, mode: str, replay: bool) -> 
     check_scores(ledger)
     if replay and "evaluation" not in ledger.seals:
         raise DataError("NO_SEALED_EVALUATION")
-    refs = read_json(frozen_path(root, 42) / VIEW)
+    refs = read_json(frozen_path(root, SETTINGS.experiment.seed) / VIEW)
     if [r["sample_id"] for r in refs] != ledger.keys:
         raise DataError("SCORE_MEMBERSHIP")
     chunks = catalogs(bundle)
     rows = ledger.outputs()["predictions.jsonl"]
-    documents = read_json(frozen_path(root, 42) / "visible/Smoke/documents.json")
+    documents = read_json(frozen_path(root, SETTINGS.experiment.seed) / "visible/Smoke/documents.json")
     labels = _labels(bundle, refs, documents)
     if mode == "retrieval_only":
         files = _retrieval(bundle, rows, refs, chunks, labels)

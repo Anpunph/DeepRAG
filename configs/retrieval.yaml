@@ -1,0 +1,14 @@
+chunking:
+  sentences_per_chunk: 3
+  overlap: 0
+  preserve_sentence_ids: true
+bm25:
+  k1: 1.5
+  b: 0.75
+  epsilon: 0.25
+retrieval:
+  strategy: bm25
+  top_k: 10
+context:
+  budget: 1200
+  budget_unit: unicode_codepoints

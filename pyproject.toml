@@ -4,7 +4,9 @@ version = "0.1.0a1"
 description = "Reproducible HotpotQA data preparation for DeepRAG"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "httpx>=0.28.1,<0.29",
     "pyarrow>=21,<26",
+    "pyyaml>=6.0.2,<7",
     "rank-bm25==0.2.2",
     "ujson>=5.10,<6",
 ]

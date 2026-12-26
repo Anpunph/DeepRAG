@@ -197,6 +197,12 @@ export_hotpot(predictions: Sequence[Prediction], manifest: SplitManifest) -> Off
 - `whole-ranked-lines-v1` 取 BM25 前 10 块，依排名、块内原序，按原句身份去重。仅对上下文字符串计 1,200 个 Unicode 码点，问题另列。每块第一条纳入的句子同时计入方括号标题及换行，每句计入 `[S1]` 等标记、空格、原文及换行。空白句或整行超限时保留原因，继续尝试后续完整原句。仅纳入后分配连续短 ID。保留检索和入选块、可见句映射、实际长度与上下文摘要。码点计数仅用于离线测试。
 - 解析器保留原始响应及失败原因，可信端逐题复核最终可见表，评分器将有效引用还原为原始标题和编号。输出与版本绑定见[评测计划](EVALUATION_PLAN.md)。第 5 节的模型预算和反馈策略留待后续授权。
 
+#### B02 的业务适配边界
+
+- B01–B02 的最新配置约定将独立业务地址和模型的逻辑项 `RAG_LLM_BASE_URL`、`RAG_LLM_MODEL` 映射到 `configs/models.yaml` 的 `llm.base_url`、`llm.model`。只有 `RAG_LLM_API_KEY` 属于敏感值。不读旧地址或模型环境变量，无 Coding Plan 回退。独立白名单锁定服务商、模型、HTTPS 目的地与密钥来源。
+- 业务适配器复用 A08 的 `Generator` 和最终可见的 `GenerationRequest`。解析只消费回答正文，禁止存储内部推理。模拟响应单列 `simulation`，不能进入 A09 Mock 或真实榜单。A09 保持零调用，另存公开生效配置摘要。
+- 费用使用独立 SQLite 事务账本，避免改写 A09 单写者离线语义。详见[身份、状态、计价和准入条件](BUSINESS_LLM.md)。仅完成模拟验证，尚无获批线上调度。
+
 ### 多跳与 LangGraph
 
 Phase 3 先用顺序调度器实现固定策略，Phase 4 将可复用节点装入 StateGraph。状态只含可序列化的事实、决策和资源计数，不保存模型私有推理。大对象按 ID 引用。

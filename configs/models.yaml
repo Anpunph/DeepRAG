@@ -1,0 +1,38 @@
+llm:
+  provider: dashscope
+  base_url: https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1
+  model: qwen3.8-flash
+  api_key_env: RAG_LLM_API_KEY
+  enable_thinking: false
+  concurrency: 10
+  rpm: 300
+  tpm: 800000
+  timeout_seconds: 60
+  max_retries: 1
+  max_tokens: 512
+  # Planning bound only. No permission to send any input.
+  max_input_tokens: 2048
+  prices_cny_per_million:
+    as_of: "2026-12-26"
+    model: qwen3.8-flash
+    input: 0.8
+    cached: 0.1
+    output: 2.7
+
+# Declarations only. Quotas have not been verified.
+embedding:
+  provider: siliconflow
+  base_url: https://api.siliconflow.cn/v1
+  model: BAAI/bge-m3
+  api_key_env: EMBEDDING_API_KEY
+  dimension: 1024
+  concurrency: 4
+  batch_size: 32
+
+reranker:
+  provider: siliconflow
+  base_url: https://api.siliconflow.cn/v1
+  model: BAAI/bge-reranker-v2-m3
+  api_key_env: RERANKER_API_KEY
+  concurrency: 4
+  batch_size: 16

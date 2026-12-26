@@ -4,11 +4,13 @@ import json
 from dataclasses import asdict, dataclass
 from typing import Protocol
 
+from deeprag.config import SETTINGS
 from deeprag.data.contracts import DataError, digest
 from deeprag.retrieval.chunks import Chunk
 
 MOCK_VERSION = "mock-digest-first-two-v1"
-PACKING = {"version": "whole-ranked-lines-v1", "top_k": 10, "budget": 1200,
+PACKING = {"version": "whole-ranked-lines-v1", "top_k": SETTINGS.retrieval.top_k,
+           "budget": SETTINGS.context.budget,
            "unit": "Unicode code points", "separator": "\n", "overflow": "skip sentence"}
 
 
@@ -55,7 +57,8 @@ class Packed:
     stats: dict
 
 
-def pack(item: QuestionInput, hits: list[Chunk], *, top_k: int = 10, budget: int = 1200) -> Packed:
+def pack(item: QuestionInput, hits: list[Chunk], *,
+         top_k: int = SETTINGS.retrieval.top_k, budget: int = SETTINGS.context.budget) -> Packed:
     """Charge the exact rendered passage string, including markers and separators."""
     if type(top_k) is not int or top_k < 1 or type(budget) is not int or budget < 0:
         raise DataError("INVALID_PACKING")
@@ -108,15 +111,25 @@ def _object(pairs: list) -> dict:
     return dict(pairs)
 
 
+def _reject_constant(value: str) -> None:
+    raise ValueError
+
+
 def parse(key: str, result: GenerationResult, allowed: tuple[str, ...]) -> Prediction:
+    mode = "mock" if result.version == MOCK_VERSION else "simulation"
+
     def failure(code: str) -> Prediction:
-        return Prediction(key, "mock", None, None, code)
+        return Prediction(key, mode, None, None, code)
 
     if result.finish_reason != "stop":
-        return failure({"refusal": "REFUSAL", "empty_context": "EMPTY_CONTEXT",
-                        "timeout": "TIMEOUT"}.get(result.finish_reason, "BAD_RESPONSE"))
+        reasons = {"refusal": "REFUSAL", "empty_context": "EMPTY_CONTEXT",
+                   "length": "TRUNCATED", "timeout": "TIMEOUT"}
+        return failure(reasons.get(result.finish_reason, "BAD_RESPONSE"))
     try:
-        data = json.loads(result.text, object_pairs_hook=_object)
+        data = json.loads(result.text, object_pairs_hook=_object, parse_constant=_reject_constant)
+        if mode != "mock":
+            # Reject unpaired surrogates and non-finite numbers at the provider boundary.
+            json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
         if not isinstance(data, dict) or data.keys() - {"answer", "citations"}:
             return failure("BAD_RESPONSE")
     except (ValueError, TypeError, RecursionError):
@@ -130,7 +143,9 @@ def parse(key: str, result: GenerationResult, allowed: tuple[str, ...]) -> Predi
         refs = None
     elif any(not isinstance(x, str) or x not in allowed for x in refs):
         error = "UNKNOWN_CITATION"
-    return Prediction(key, "mock", answer, refs, error)
+        if mode != "mock":
+            refs = None
+    return Prediction(key, mode, answer, refs, error)
 
 
 def generate(item: QuestionInput, context: Packed, adapter: Generator
