@@ -63,8 +63,13 @@ def windows(title: str, sentences: tuple[str, ...], size: int = 3, overlap: int 
         ids = tuple(i for i in range(start, stop) if i not in hidden)
         if ids:
             spans = [(i, 0, len(sentences[i])) for i in ids]
-            cid = digest({"document_id": key, "version": WINDOW, "size": size,
-                          "overlap": overlap, "sentence_ids": ids, "intervals": spans})
+            identity = {"document_id": key, "version": WINDOW, "size": size,
+                        "overlap": overlap, "sentence_ids": ids, "intervals": spans}
+            # Masks can make two overlapping source windows look identical.
+            # Preserve the original v1 payload for disjoint baseline windows.
+            if overlap:
+                identity["source_window"] = [start, stop]
+            cid = digest(identity)
             result.append(Chunk(key, title, ids, tuple(sentences[i] for i in ids), cid))
         if stop == len(sentences):
             break
