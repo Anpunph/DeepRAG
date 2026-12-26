@@ -2,7 +2,7 @@
 
 DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文档累积证据、给出句级引用并在证据不足时拒答的问答系统。以 HotpotQA 为第一套基准，分别考察检索是否找全证据、答案是否正确，以及额外调用是否值得。
 
-**Phase 1A 已有可离线复算的 BM25 检索基线。** A01–A03 已合并，A04–A06 待审核。HotpotQA 固定分片保留全部 7,405 条记录，唯一越界 ERROR 仅在准入时隔离。Smoke 20、Development 100 分别运行逐题与共享池检索。Final 500 保持封存，Reserve 6,784 未参与。当前未做生成或官方问答评分。实测结果见[进度记录](docs/PROGRESS.md)。
+**Phase 1A 支持离线检索、确定性 Mock 和官方脚本复算。** A01–A06 已合并，A07–A09 待人工审核。HotpotQA 固定分片保留全部 7,405 条记录，唯一越界 ERROR 仅在准入时隔离。逐题与共享池检索已覆盖 Smoke 20 和 Development 100，Mock 链路仅验证 Smoke。Final 500 保持封存，Reserve 6,784 未参与。实测结果见[进度记录](docs/PROGRESS.md)。
 
 ## 五项目标与验证路线
 
@@ -34,7 +34,7 @@ DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文
 
 `--offline` 限制 uv 访问依赖源。数据程序仅 `fetch` 可联网，已有分片先复验，合法时直接复用。来源为 [HotpotQA](https://hotpotqa.github.io/)（Yang 等，2018，[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)）的 [HF 固定版本](https://huggingface.co/datasets/hotpotqa/hotpot_qa/tree/1908d6afbbead072334abe2965f91bd2709910ab/distractor)，仅获取 distractor 的 validation。完整性契约见 [DESIGN](docs/DESIGN.md)。
 
-以下命令均可离线执行。测试默认关闭 Python 网络连接。单跑合成测试时使用 `-m 'not real'`，真实测试须传入外部数据目录。
+以下命令均可离线执行。测试默认关闭 Python 网络连接。单跑合成测试时使用 `-m 'not real'`，真实测试须传入外部数据目录，完整回归的额外输入见下文「离线复现 Smoke 评测」。
 
 ```bash
 (
@@ -47,7 +47,6 @@ DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文
   uv run --locked --offline python -m deeprag.data split --root "$DEEPRAG_DATA_ROOT" --seed 42
   uv run --locked --offline python -m deeprag.data split --root "$DEEPRAG_DATA_ROOT" --seed 42 \
     --policy policies/quarantine-v1.json
-  uv run --locked --offline pytest tests --tb=short --data-root="$DEEPRAG_DATA_ROOT" -p no:cacheprovider
 )
 ```
 
@@ -82,12 +81,83 @@ DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文
 
 每组摘要与耗时在 `runs/<run_id>/evaluation/<Smoke|Development>/<Distractor|Pooled>/metrics.json`。同目录还有逐题指标和未找全或技术失败记录。运行目录含评分专用数据，仅限可信侧访问，勿提交或对外发布。正常输出仅含状态、数量和摘要。
 
+## 离线复现 Smoke 评测
+
+使用上文的正式冻结目录。A07 需要在仓库外准备原版脚本和同提交的 Apache-2.0 许可证，已有文件直接复验。仅首次获取需要网络。在隔离环境执行前，按[上游记录](docs/UPSTREAM_ANALYSIS.md)审读脚本，核实依赖、读取的两个 JSON 和输出行为。
+
+```bash
+(
+  set -euo pipefail
+  unset LLM_API_KEY EMBEDDING_API_KEY RERANKER_API_KEY RAG_LLM_API_KEY
+  umask 077
+  upstream=/workspace/deeprag-data/upstream/hotpot
+  commit=3635853403a8735609ee997664e1528f4480762a
+  mkdir -p "$upstream"
+  cd "$upstream"
+  for file in hotpot_evaluate_v1.py LICENSE.txt; do
+    if [ ! -e "$file" ]; then
+      curl -q --proto '=https' --fail --silent --show-error --max-time 30 --max-filesize 40000 \
+        "https://raw.githubusercontent.com/hotpotqa/hotpot/$commit/$file" -o "$file" \
+        -w '%{http_code}\n' | grep -x 200
+    fi
+  done
+  sha256sum --check <<'SUMS'
+d35fc91a6db21d791dbdda11daf3856e9359f5701d54e3eefba20d88fecc02c0  hotpot_evaluate_v1.py
+9c264489d021e5905c0544f75e292c63f78dca56acd2aec395dd36dcc41940c7  LICENSE.txt
+SUMS
+)
+```
+
+每个协议先独立检索并封存，再用显式的 `--source` 关联 Mock。以下在第 7 个终态后暂停，省去 `--limit 7` 即可连续执行。中断后沿用打印的 ID 执行 `status` 和 `resume`，新实验请用新 ID。重复 `new` 会拒绝覆盖。
+
+```bash
+(
+  set -euo pipefail
+  unset LLM_API_KEY EMBEDDING_API_KEY RERANKER_API_KEY RAG_LLM_API_KEY
+  umask 077
+  export PYTHONPATH=src OPENBLAS_NUM_THREADS=1 UV_CACHE_DIR=/workspace/.uv-cache-deeprag
+  root=/workspace/deeprag-data
+  smoke_experiment() {
+    uv run --locked --offline python -m deeprag.experiments.phase1a "$@" --root "$root"
+  }
+  batch="smoke-$(date -u +%Y%m%dT%H%M%SZ)"
+  for protocol in Distractor Pooled; do
+    for mode in retrieval_only mock; do
+      id="$batch-$protocol-$mode"
+      echo "$id"
+      args=(--run-id "$id" --mode "$mode" --protocol "$protocol")
+      if [ "$mode" = mock ]; then args+=(--source "$batch-$protocol-retrieval_only"); fi
+      smoke_experiment new "${args[@]}" --limit 7
+      for step in status resume score replay; do
+        smoke_experiment "$step" --run-id "$id"
+      done
+    done
+  done
+)
+```
+
+- `status` 显示状态、尝试和失败原因计数。未确认的执行结果会阻断续跑，保留现场核查。仅明确的离线 Mock 超时可重试一次。配置、版本、摘要或来源冲突时禁止复用。
+- `score` 从封存输出独立评分，`replay` 只读复算并逐字节核对。两者均不发起检索或生成。Mock 固定取前 10 块，用 1,200 个 Unicode 码点装箱。仅用于验证接口，禁止作为真实问答成绩。
+- `runs/<run_id>/` 含清单、受限输入、检查点、`output/` 事件与预测、`evaluation/` 评分及诊断。查看示例与本批完整证据见[进度记录](docs/PROGRESS.md)。运行器只支持正式 Smoke，原始 ID、题目和标签不得对外展示。
+- 全量测试需原始分片、正式冻结、已审评分脚本和 `runs/bm25-v1/` 的 A06 基线。该历史基线供逐字节回归对照，运行 A09 本身无需此目录。若从空目录重建，先按上节使用 `run_id=bm25-v1` 完成 A06 三步，已有证据不覆盖。
+
+在上述离线环境中，使用下列命令运行完整回归。
+
+```bash
+(
+  unset LLM_API_KEY EMBEDDING_API_KEY RERANKER_API_KEY RAG_LLM_API_KEY
+  umask 077
+  export PYTHONPATH=src OPENBLAS_NUM_THREADS=1 UV_CACHE_DIR=/workspace/.uv-cache-deeprag
+  uv run --locked --offline pytest tests --data-root=/workspace/deeprag-data --tb=no -p no:cacheprovider
+)
+```
+
 ## 阶段与目标
 
 | 版本 | 交付目标 | 当前状态 |
 |---|---|---|
-| v0.1 · Phase 1A | 数据、句级映射、BM25、检索评测、官方评分适配与 Mock | [A01–A06](docs/TASKS.md) 已完成开发，A07–A09 未执行 |
-| v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | 待 1A 及业务模型授权 |
+| v0.1 · Phase 1A | 数据、句级映射、BM25、检索评测、官方评分适配与 Mock | [A01–A09](docs/TASKS.md) 离线验收通过，第三批待审核 |
+| v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | 待 1A 审核和业务模型授权 |
 | v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | 规划 |
 | v0.3 · Phase 3–4 | 改写、分解、固定与自适应多跳 | 规划 |
 | v0.4 · Phase 5 | 证据充分性、补检、引用验证和拒答 | 规划 |
