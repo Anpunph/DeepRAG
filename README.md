@@ -2,7 +2,7 @@
 
 DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文档累积证据、给出句级引用并在证据不足时拒答的问答系统。以 HotpotQA 为第一套基准，分别考察检索是否找全证据、答案是否正确，以及额外调用是否值得。
 
-**Phase 1A 第一批 A01–A03 已通过受控隔离复验，等待人工代码审核。** 固定 HotpotQA 分片保留原始 7,405 条记录，包括 1 条支持事实越界 ERROR。仅该事件获准隔离。正式划分为 Smoke 20、Development 100、Final 500、Reserve 6,784，共 7,404 条。Final 保持封存。当前没有检索、生成服务或实验成绩。详情见[进度记录](docs/PROGRESS.md)。
+**Phase 1A 已有可离线复算的 BM25 检索基线。** A01–A03 已合并，A04–A06 待审核。HotpotQA 固定分片保留全部 7,405 条记录，唯一越界 ERROR 仅在准入时隔离。Smoke 20、Development 100 分别运行逐题与共享池检索。Final 500 保持封存，Reserve 6,784 未参与。当前未做生成或官方问答评分。实测结果见[进度记录](docs/PROGRESS.md)。
 
 ## 五项目标与验证路线
 
@@ -57,13 +57,36 @@ DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文
 - `--policy` 指向候选 JSON。其内容必须与 `contracts.py` 独立固定的唯一授权匹配。只有快照、全量审计、事件、准入与产物全部核验通过才会发布或复用。正式种子为 42。Linux 原子不覆盖发布要求支持 `renameat2`。
 - `frozen/<revision>/<任务摘要>/` 保存正式产物，重复执行会完整复算。发现缺件或冲突即拒绝，须保留现场。旧诊断数据和 `manifest-v1` 单独保留，不能作为开发输入。
 - `read_visible` 需显式传入政策路径。可信构建代码先重验快照、政策及整套产物，开发接口仅返回 Smoke 或 Development 的问题或独立文档。无 Final、隔离记录或评测标签读取入口。当前验证文件与接口边界，未实现操作系统级隔离。
-- 官方 JSON 与 HF Parquet 的语义对照基于人工合成样例。当前只验证数据边界，尚未进行共享语料检索或 Final 效果评测。所有数据产物留在仓库外。
+- 官方 JSON 与 HF Parquet 的语义对照基于人工合成样例。真实语料与检索实验仅使用固定 HF 快照。所有数据产物留在仓库外。
+
+## 离线复现 BM25 检索
+
+先按上文完成依赖同步和授权政策下的正式冻结。使用已验证的 Python 3.12、Linux 和 uv 环境。首次运行用新目录，已有同名结果会被拒绝。以下三步分别运行可信构建与检索、独立评分和离线复算。
+
+```bash
+(
+  set -e
+  unset LLM_API_KEY EMBEDDING_API_KEY RERANKER_API_KEY RAG_LLM_API_KEY
+  umask 077
+  export PYTHONPATH=src DEEPRAG_DATA_ROOT=/workspace/deeprag-data
+  export UV_CACHE_DIR=/workspace/.uv-cache-deeprag OPENBLAS_NUM_THREADS=1
+  run_id="bm25-$(date -u +%Y%m%dT%H%M%SZ)"
+  for action in run score replay; do
+    uv run --locked --offline python -m deeprag.experiments.retrieval "$action" \
+      --root "$DEEPRAG_DATA_ROOT" --run-id "$run_id"
+  done
+)
+```
+
+在上述环境内，仅核验本轮结果时运行 `uv run --locked --offline python -m deeprag.experiments.retrieval replay --root "$DEEPRAG_DATA_ROOT" --run-id bm25-v1`。复算读取已保存的清单、逐题排名、候选与受限标注，逐字节比较评测输出，无须再建索引。检索使用相同分词器和固定 BM25 参数，具体口径见[设计](docs/DESIGN.md)和[评测计划](docs/EVALUATION_PLAN.md)。
+
+每组摘要与耗时在 `runs/<run_id>/evaluation/<Smoke|Development>/<Distractor|Pooled>/metrics.json`。同目录还有逐题指标和未找全或技术失败记录。运行目录含评分专用数据，仅限可信侧访问，勿提交或对外发布。正常输出仅含状态、数量和摘要。
 
 ## 阶段与目标
 
 | 版本 | 交付目标 | 当前状态 |
 |---|---|---|
-| v0.1 · Phase 1A | 数据、句级映射、BM25、检索评测、官方评分适配与 Mock | A01–A03 [已复验](docs/TASKS.md)，A04 尚未开始 |
+| v0.1 · Phase 1A | 数据、句级映射、BM25、检索评测、官方评分适配与 Mock | [A01–A06](docs/TASKS.md) 已完成开发，A07–A09 未执行 |
 | v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | 待 1A 及业务模型授权 |
 | v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | 规划 |
 | v0.3 · Phase 3–4 | 改写、分解、固定与自适应多跳 | 规划 |
