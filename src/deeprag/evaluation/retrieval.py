@@ -5,11 +5,12 @@ from collections import Counter
 from dataclasses import dataclass
 from statistics import fmean
 
+from deeprag.config import SETTINGS
 from deeprag.data.contracts import DataError, digest
 from deeprag.retrieval.bm25 import tokenize
 from deeprag.retrieval.chunks import Chunk, document_id, windows
 
-KS = (1, 3, 5, 10)
+KS = SETTINGS.evaluation.top_k_values
 LEVELS = ("document", "chunk")
 OUTCOMES = ("uncovered", "technical_error", "miss", "complete")
 Sentence = tuple[str, int]
@@ -21,7 +22,7 @@ class Reference:
     chunks: frozenset[str]
 
 
-def reference(row: dict, aliases: dict, overlap: int = 0) -> Reference:
+def reference(row: dict, aliases: dict, overlap: int = SETTINGS.chunking.overlap) -> Reference:
     """Resolve original facts against reference paragraphs before consulting rankings."""
     gold, relevant = set(), set()
     for title, i in row["facts"]:

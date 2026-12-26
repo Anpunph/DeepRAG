@@ -2,7 +2,24 @@
 
 DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文档累积证据、给出句级引用并在证据不足时拒答的问答系统。以 HotpotQA 为第一套基准，分别考察检索是否找全证据、答案是否正确，以及额外调用是否值得。
 
-**Phase 1A 支持离线检索、确定性 Mock 和官方脚本复算。** A01–A06 已合并，A07–A09 待人工审核。HotpotQA 固定分片保留全部 7,405 条记录，唯一越界 ERROR 仅在准入时隔离。逐题与共享池检索已覆盖 Smoke 20 和 Development 100，Mock 链路仅验证 Smoke。Final 500 保持封存，Reserve 6,784 未参与。实测结果见[进度记录](docs/PROGRESS.md)。
+**Phase 1A 支持离线检索、确定性 Mock 和官方脚本复算。** A01–A09 已合并。Phase 1B 已选定 Qwen3.8-Flash，B02 支持有界并发模拟，线上调用仍关闭。HotpotQA 固定分片保留全部 7,405 条记录，唯一越界 ERROR 仅在准入时隔离。逐题与共享池检索已覆盖 Smoke 20 和 Development 100，Mock 链路仅验证 Smoke。Final 500 保持封存，Reserve 6,784 未参与。实测结果见[进度记录](docs/PROGRESS.md)。
+
+## Phase 1B 配置与离线验收
+
+- [models.yaml](configs/models.yaml) 管理服务、推理、速率与价格。[retrieval.yaml](configs/retrieval.yaml) 管理切片、BM25、装箱。[experiment.yaml](configs/experiment.yaml) 管理运行、评测、输出和预算。启动时统一加载，无热更新。改 YAML 不授予调用、数据或 Final 权限。
+- 默认 Smoke、Pooled Context、Mock、零预算。A09 新建时仅 `--mode`、`--protocol` 可覆盖对应 YAML 项，Mock 仍须 `--source` 指向本版封存的检索运行。后续操作按原清单校验。跨代码版本请用对应检出和依赖锁复算。
+- 离线运行无需密钥文件。[.env.example](.env.example) 仅列名称。未来获批后，业务密钥 `RAG_LLM_API_KEY` 从被忽略的 `.env.local` 或同名环境变量按需读取，本地文件优先。禁止借用 Coding Plan。Embedding、Reranker 仅有声明。
+- 使用下节的锁定环境后，可单独检查公开配置、摘要与合成验收。B02 默认关闭思考，并发上限 10。性能对照仅用同一组合成输入和 100 毫秒固定延迟，输出目录必须是仓库外的新目录。B02 没有线上 CLI。北京地域免费试用须在后续授权前核实用尽即停，禁止 Batch 和自动付费。计费依据、重试和待审批事项见[业务模型核查](docs/BUSINESS_LLM.md)。
+
+```bash
+(
+  unset LLM_API_KEY EMBEDDING_API_KEY RERANKER_API_KEY RAG_LLM_API_KEY
+  export PYTHONPATH=src UV_CACHE_DIR=/workspace/.uv-cache-deeprag
+  uv run --locked --offline python -m deeprag.config
+  uv run --locked --offline pytest tests/test_config.py tests/test_qwen.py tests/test_concurrent.py -m 'not real' -p no:cacheprovider -q
+  uv run --locked --offline python -m deeprag.experiments.simulate --output "/workspace/deeprag-data/acceptance/qwen-$(date -u +%Y%m%dT%H%M%SZ)"
+)
+```
 
 ## 五项目标与验证路线
 
@@ -156,8 +173,8 @@ SUMS
 
 | 版本 | 交付目标 | 当前状态 |
 |---|---|---|
-| v0.1 · Phase 1A | 数据、句级映射、BM25、检索评测、官方评分适配与 Mock | [A01–A09](docs/TASKS.md) 离线验收通过，第三批待审核 |
-| v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | 待 1A 审核和业务模型授权 |
+| v0.1 · Phase 1A | 数据、句级映射、BM25、检索评测、官方评分适配与 Mock | [A01–A09](docs/TASKS.md) 离线验收通过并已合并 |
+| v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | B01 选型确认，B02 离线通过，B03 未授权 |
 | v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | 规划 |
 | v0.3 · Phase 3–4 | 改写、分解、固定与自适应多跳 | 规划 |
 | v0.4 · Phase 5 | 证据充分性、补检、引用验证和拒答 | 规划 |

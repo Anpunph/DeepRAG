@@ -1,0 +1,252 @@
+"""One immutable snapshot per process. No environment lookup or credential fields."""
+
+import json
+import math
+from dataclasses import asdict, dataclass, fields, is_dataclass, replace
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import yaml
+
+from deeprag.data.contracts import DataError, digest
+
+CONFIGS = Path(__file__).resolve().parents[2] / "configs"
+PROTOCOL = {"pooled_context": "Pooled", "distractor": "Distractor"}
+# Trust anchors, independent of the selected values in YAML.
+TRUST = {
+    "llm": ("dashscope", "https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1",
+            "qwen3.8-flash", "RAG_LLM_API_KEY"),
+    "embedding": ("siliconflow", "https://api.siliconflow.cn/v1", "BAAI/bge-m3", "EMBEDDING_API_KEY"),
+    "reranker": ("siliconflow", "https://api.siliconflow.cn/v1", "BAAI/bge-reranker-v2-m3",
+                 "RERANKER_API_KEY"),
+}
+
+
+@dataclass(frozen=True)
+class Prices:
+    as_of: str
+    input: float
+    cached: float
+    model: str
+    output: float
+
+
+@dataclass(frozen=True)
+class Service:
+    provider: str
+    base_url: str
+    model: str
+    api_key_env: str
+    concurrency: int
+
+    def verify(self, role: str) -> None:
+        expected = TRUST.get(role)
+        # A compatible alternate can be explicitly selected for simulations only.
+        if role == "llm" and self.model == "qwen3.7-flash":
+            expected = (*expected[:2], self.model, expected[3])
+        if (self.provider, self.base_url, self.model, self.api_key_env) != expected:
+            raise DataError("UNTRUSTED_SERVICE")
+
+
+@dataclass(frozen=True)
+class LLM(Service):
+    enable_thinking: bool
+    max_tokens: int
+    max_input_tokens: int
+    rpm: int
+    tpm: int
+    timeout_seconds: int
+    max_retries: int
+    prices_cny_per_million: Prices
+
+    @property
+    def reserved_output(self) -> int:
+        # Chat API permits a deviation of up to ten tokens from max_completion_tokens.
+        return self.max_tokens + 10
+
+
+@dataclass(frozen=True)
+class Planned(Service):
+    batch_size: int
+
+
+@dataclass(frozen=True)
+class Embedding(Planned):
+    dimension: int
+
+
+@dataclass(frozen=True)
+class Chunking:
+    sentences_per_chunk: int
+    overlap: int
+    preserve_sentence_ids: bool
+
+
+@dataclass(frozen=True)
+class BM25:
+    k1: float
+    b: float
+    epsilon: float
+
+
+@dataclass(frozen=True)
+class Retrieval:
+    strategy: str
+    top_k: int
+
+
+@dataclass(frozen=True)
+class Context:
+    budget: int
+    budget_unit: str
+
+
+@dataclass(frozen=True)
+class Experiment:
+    mode: str
+    dataset: str
+    protocol: str
+    seed: int
+
+
+@dataclass(frozen=True)
+class Budget:
+    max_requests: int
+    max_total_tokens: int
+    max_cost_cny: float
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    top_k_values: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class Output:
+    save_predictions: bool
+    save_metrics: bool
+    save_reasoning: bool
+
+
+@dataclass(frozen=True)
+class Settings:
+    llm: LLM
+    embedding: Embedding
+    reranker: Planned
+    chunking: Chunking
+    bm25: BM25
+    retrieval: Retrieval
+    context: Context
+    experiment: Experiment
+    budget: Budget
+    evaluation: Evaluation
+    output: Output
+
+    def validate(self) -> None:
+        for role in TRUST:
+            service = getattr(self, role)
+            service.verify(role)
+            if not 1 <= service.concurrency <= 128:
+                raise DataError("INVALID_CONCURRENCY")
+        m, p = self.llm, self.llm.prices_cny_per_million
+        if (m.enable_thinking is not False or p.model != m.model or m.max_tokens > 131072
+                or not 1 <= m.max_input_tokens <= 991000 or m.max_tokens < 1
+                or m.max_input_tokens + m.reserved_output > min(1000000, m.tpm)
+                or m.model == "qwen3.7-flash" and m.max_input_tokens > 32000
+                or not 1 <= m.rpm <= 1_000_000 or m.tpm > 10**10
+                or not 1 <= m.timeout_seconds <= 900 or not 0 <= m.max_retries <= 1
+                or self.embedding.dimension != 1024
+                or any(not 1 <= x.batch_size <= 1024 for x in (self.embedding, self.reranker))):
+            raise DataError("INVALID_MODEL_OPTIONS")
+        prices = (p.input, p.cached, p.output)
+        if (date.fromisoformat(p.as_of).isoformat() != p.as_of
+                or any(not 0 < v <= 10000 or Decimal(str(v)) % Decimal(".0001") for v in prices)):
+            raise DataError("INVALID_PRICES")
+        c, b, ks = self.chunking, self.bm25, self.evaluation.top_k_values
+        if (type(ks) is not tuple or not ks
+                or any(type(k) is not int or not 1 <= k <= 1000 for k in ks)
+                or tuple(sorted(set(ks))) != ks or not {1, 3, 5, 10}.issubset(ks)):
+            raise DataError("INVALID_TOP_K_VALUES")
+        if (not 0 <= c.overlap < c.sentences_per_chunk <= 1000 or not c.preserve_sentence_ids
+                or not 0 < b.k1 <= 100 or not 0 <= b.b <= 1 or not 0 <= b.epsilon <= 1
+                or self.retrieval.strategy != "bm25" or not 1 <= self.retrieval.top_k <= 1000
+                or self.context.budget_unit != "unicode_codepoints" or not 1 <= self.context.budget <= 10**6):
+            raise DataError("INVALID_RETRIEVAL")
+        e, cap = self.experiment, self.budget
+        if (e.mode not in ("mock", "retrieval_only") or e.protocol not in PROTOCOL
+                or e.dataset != "smoke" or e.seed != 42 or self.output != Output(True, True, False)
+                or not 0 <= cap.max_requests <= 10**6 or not 0 <= cap.max_total_tokens <= 10**12
+                or not 0 <= cap.max_cost_cny <= 10**6):
+            raise DataError("INVALID_EXPERIMENT")
+
+    def offline(self, mode: str, protocol: str) -> "Settings":
+        name = next((k for k, v in PROTOCOL.items() if v == protocol), None)
+        if name is None or mode not in ("mock", "retrieval_only"):
+            raise DataError("INVALID_EXPERIMENT")
+        return replace(self, experiment=replace(self.experiment, mode=mode, protocol=name),
+                       budget=Budget(0, 0, 0.0))
+
+    def snapshot(self) -> dict:
+        public = asdict(self)
+        public["evaluation"]["top_k_values"] = list(self.evaluation.top_k_values)
+        return {"effective_config": public, "effective_config_sha256": digest(public)}
+
+
+class _Strict(yaml.SafeLoader):
+    def compose_node(self, parent, index):
+        if self.peek_event().anchor or self.peek_event().tag:
+            raise DataError("INVALID_YAML")
+        return super().compose_node(parent, index)
+
+    def construct_mapping(self, node, deep=False):
+        result = {}
+        for k, v in node.value:
+            key = self.construct_object(k, deep=deep)
+            if type(key) is not str or key in result:
+                raise DataError("INVALID_CONFIG_KEY")
+            result[key] = self.construct_object(v, deep=deep)
+        return result
+
+
+def _decode(kind: type, obj: object) -> object:
+    if is_dataclass(kind):
+        if type(obj) is not dict or set(obj) != {f.name for f in fields(kind)}:
+            raise DataError("CONFIG_FIELDS")
+        return kind(**{f.name: _decode(f.type, obj[f.name]) for f in fields(kind)})
+    if kind == tuple[int, ...]:
+        if type(obj) is not list:
+            raise DataError("INVALID_TOP_K_VALUES")
+        return tuple(obj)  # Settings.validate checks each element before sorting or comparing.
+    if kind is float and type(obj) in (float, int) and math.isfinite(obj):
+        return float(obj)
+    if kind in (str, int, bool) and type(obj) is kind:
+        return obj
+    raise DataError("CONFIG_TYPE")
+
+
+def load_config(folder: Path = CONFIGS) -> Settings:
+    sections = {"models": {"llm", "embedding", "reranker"},
+                "retrieval": {"chunking", "bm25", "retrieval", "context"},
+                "experiment": {"experiment", "budget", "evaluation", "output"}}
+    raw = {}
+    try:
+        for name, required in sections.items():
+            path = folder / f"{name}.yaml"
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+                raise DataError("INVALID_CONFIG_FILE")
+            doc = yaml.load(path.read_text(encoding="utf-8"), Loader=_Strict)
+            if type(doc) is not dict or set(doc) != required:
+                raise DataError("CONFIG_SECTIONS")
+            raw.update(doc)
+        settings = _decode(Settings, raw)
+        settings.validate()
+        return settings
+    except (OSError, ValueError, OverflowError, RecursionError, yaml.YAMLError):
+        raise DataError("INVALID_CONFIG") from None
+
+
+SETTINGS = load_config()
+
+if __name__ == "__main__":
+    print(json.dumps(SETTINGS.snapshot(), sort_keys=True, indent=2))

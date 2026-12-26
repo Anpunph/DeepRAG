@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+from deeprag.config import SETTINGS
 from deeprag.data.contracts import DataError, digest
 
 NAMESPACE = "hotpotqa/hotpot_qa"
@@ -51,7 +52,8 @@ def valid_id(value: object) -> bool:
             and all(c in "0123456789abcdef" for c in value))
 
 
-def windows(title: str, sentences: tuple[str, ...], size: int = 3, overlap: int = 0,
+def windows(title: str, sentences: tuple[str, ...], size: int = SETTINGS.chunking.sentences_per_chunk,
+            overlap: int = SETTINGS.chunking.overlap,
             hidden: frozenset[int] = frozenset()) -> tuple[Chunk, ...]:
     if (type(size) is not int or type(overlap) is not int or not 0 <= overlap < size
             or any(type(i) is not int or not 0 <= i < len(sentences) for i in hidden)):

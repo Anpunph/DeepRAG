@@ -6,6 +6,7 @@ import tempfile
 from importlib.metadata import version
 from pathlib import Path
 
+from deeprag.config import SETTINGS
 from deeprag.data.build import frozen_path
 from deeprag.data.contracts import DataError, digest, outside_repo
 from deeprag.data.corpus import APPROVED_MANIFEST, PROTOCOLS, RULES, build_scope, verified_inputs
@@ -37,8 +38,9 @@ def path_for(root: Path, run_id: str) -> Path:
 def configuration(mode: str, protocol: str) -> dict:
     if mode not in MODES or protocol not in PROTOCOLS:
         raise DataError("INVALID_EXPERIMENT")
-    return {"mode": mode, "partition": "Smoke", "protocol": protocol, "seed": 42,
-            "index": CONFIG, "rules": RULES, "depth": "all-term-matches", "k": [1, 3, 5, 10],
+    return {"mode": mode, "partition": "Smoke", "protocol": protocol, "seed": SETTINGS.experiment.seed,
+            "index": CONFIG, "rules": RULES, "depth": "all-term-matches",
+            "k": list(SETTINGS.evaluation.top_k_values),
             "packing": PACKING, "mock": MOCK_VERSION if mode == "mock" else None,
             "model_calls": 0, "cost": 0, "cache": "run-local-index", "max_attempts": LIMIT,
             "scorer": UPSTREAM, "ujson": version("ujson"), "version": "phase1a-smoke-v1"}
@@ -68,7 +70,7 @@ def _check_inputs(root: Path, data: dict, keys: list, bundle: dict, protocol: st
     policy = parse_policy(POLICY.read_bytes())
     if policy["sample_id"] in keys or data["quarantine_policy_digest"] != digest(policy):
         raise DataError("POLICY_MISMATCH")
-    target = frozen_path(root, 42)
+    target = frozen_path(root, SETTINGS.experiment.seed)
     if outside_repo(target) != target:
         raise DataError("INVALID_FROZEN_PATH")
     manifest = read_json(target / "manifest.json")
@@ -126,7 +128,8 @@ def create(root: Path, run_id: str, mode: str, protocol: str, source: str | None
         data, keys, bundle = _prepare_inputs(root, protocol)
     frozen = _check_inputs(root, data, keys, bundle, protocol)
     stamp = code_stamp()
-    manifest = {"run_id": run_id, "config": config, "config_digest": digest(config),
+    manifest = {**SETTINGS.offline(mode, protocol).snapshot(),
+                "run_id": run_id, "config": config, "config_digest": digest(config),
                 "code": stamp, "data": data, "data_digest": APPROVED_MANIFEST,
                 "frozen_digest": frozen, "participants": keys, "source": parent,
                 "bundle_digest": digest(bundle),
@@ -145,7 +148,9 @@ def inputs(root: Path, folder: Path, mode: str, protocol: str) -> tuple[dict, di
     manifest = read_json(folder / "manifest.json")
     config = configuration(mode, protocol)
     current = code_stamp()
-    if (manifest["run_id"] != folder.name or manifest["config"] != config
+    snapshot = SETTINGS.offline(mode, protocol).snapshot()
+    if (any(manifest.get(k) != v for k, v in snapshot.items())
+            or manifest["run_id"] != folder.name or manifest["config"] != config
             or digest(config) != manifest["config_digest"]
             or manifest["data_digest"] != APPROVED_MANIFEST
             or manifest["code"]["code_digest"] != current["code_digest"]

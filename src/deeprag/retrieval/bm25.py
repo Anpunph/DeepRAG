@@ -3,17 +3,18 @@
 import math
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from importlib.metadata import version
 
 from rank_bm25 import BM25Okapi
 
+from deeprag.config import SETTINGS
 from deeprag.data.contracts import DataError, digest
 
 from .chunks import Chunk, valid_id
 
 TOKEN = re.compile(r"[^\W_]+")
-PARAMETERS = {"k1": 1.5, "b": 0.75, "epsilon": 0.25}
+PARAMETERS = asdict(SETTINGS.bm25)
 CONFIG = {"engine": "BM25Okapi", "rank_bm25": version("rank-bm25"),
           "numpy": version("numpy"), "params": PARAMETERS, "unicode": unicodedata.unidata_version,
           "tokenizer": "casefold-alnum-v1", "pattern": TOKEN.pattern, "stopwords": [],

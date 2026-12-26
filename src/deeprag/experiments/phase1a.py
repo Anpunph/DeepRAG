@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 
+from deeprag.config import PROTOCOL, SETTINGS
 from deeprag.data.contracts import DataError, outside_repo
 from deeprag.data.corpus import PROTOCOLS
 
@@ -24,7 +25,8 @@ def action(root: Path, run_id: str, command: str, *, mode: str | None = None,
     if limit is not None and (command not in ("new", "resume") or limit < 1):
         raise DataError("INVALID_LIMIT")
     if command == "new":
-        create(root, run_id, mode, protocol, source)
+        defaults = SETTINGS.experiment
+        create(root, run_id, mode or defaults.mode, protocol or PROTOCOL[defaults.protocol], source)
     with exclusive(folder):
         saved = read_json(folder / "manifest.json")
         config = saved["config"]

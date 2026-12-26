@@ -21,7 +21,7 @@ PROJECT = Path(__file__).resolve().parents[3]
 
 def code_stamp() -> dict:
     def git(*args: str) -> str:
-        return subprocess.check_output(["git", *args], cwd=PROJECT, text=True).strip()
+        return subprocess.check_output(["git", *args], cwd=PROJECT, env={}, text=True).strip()
 
     files = sorted((PROJECT / "src/deeprag").rglob("*.py"))
     files.extend([PROJECT / "pyproject.toml", PROJECT / "uv.lock"])
