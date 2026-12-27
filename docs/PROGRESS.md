@@ -1,10 +1,22 @@
 # 进度与交接
 
-**Phase 1A 已全部验收并合并。** [PR #4](https://github.com/Anpunph/DeepRAG/pull/4) 合并至 `main` 的获批提交为 `31f8b8f63b96c022e538d2b519322e935aa1ea47`。以下 Phase 1A 实测为各批交付时的历史记录。
+**Phase 1A、Phase 1B 均已验收并合并。** [PR #7](https://github.com/Anpunph/DeepRAG/pull/7) 于 2026-12-27 合并到 `main`，获批基准为 `9b409278ec5d18415e9d96ce264d96d2d0a77a0a`。此前各批状态按交付时点保留。
+
+## Phase 2 检索专项设计 · 2026-12-27
+
+分支 `docs/phase2-retrieval-design`，仅更新文档。设计方向已确认，[接口与权限](DESIGN.md#31-phase-2-检索边界)、[检索对照](EVALUATION_PLAN.md#phase-2-检索对照)和[三批任务](TASKS.md#phase-2-多路召回与检索优化)已完成一致性审核，开发待授权。未安装依赖、启动 Milvus、调用模型或执行实验。下列实验数据均复用历史结果。
+
+- [Development 100 题](#真实检索指标)用于选参。Distractor、Pooled 的 CER@3/5/10 分别为 47% / 63% / 86% 和 39% / 51% / 74%。[遗漏分析](#development-失败分析)中，Top-10 未找全 14/26 题，漏 15/29 块，中位排名 14/19。共享池 999 篇、1,687 块，29 个漏块均有词项交集，需区分弱匹配、竞争排名和多跳缺口，不能排除语义差异。
+- 下方 B04–B05 的 40 题次中，35 次检索已找全，15 次装箱后不再完整。Phase 2 固定装箱，以排序和候选覆盖的配对变化解释保留损失，避免用 Smoke 调参。Final 继续封存。
+- 首个未实施任务为 P2-01。第一批需另批开发、依赖与本地向量库运行。公开请求定义确认 Embedding 文本数组上限为 32 条，重排批量 16 仅为配置建议。真实向量化前按[服务核查](DESIGN.md#34-siliconflow-服务核查)确认账户、数据外发范围、长度限制、调用和费用上限，授权不足时限于获批离线工作。
+
+## Phase 1 历史交付
+
+[PR #4](https://github.com/Anpunph/DeepRAG/pull/4) 合并至 `main` 的获批提交为 `31f8b8f63b96c022e538d2b519322e935aa1ea47`。以下 Phase 1A 实测为各批交付时的历史记录。
 
 ## B04–B05 双协议 Smoke · 2026-12-27
 
-[PR #6](https://github.com/Anpunph/DeepRAG/pull/6) 已合并。分支 `feat/phase1b-batch-evaluation` 基准为 `7ddf9b439e0bed7730b892fe83d9899556c19f1a`。**B04、B05 及 Phase 1B 双协议 Smoke 技术验收 PASS**，待人工审核和持久化授权。
+[PR #6](https://github.com/Anpunph/DeepRAG/pull/6) 已合并。分支 `feat/phase1b-batch-evaluation` 基准为 `7ddf9b439e0bed7730b892fe83d9899556c19f1a`。**B04、B05 及 Phase 1B 双协议 Smoke 技术验收 PASS**，已通过 PR #7 合并。
 
 - 复用[预检](BUSINESS_LLM.md#b04-双协议准入)及 A09 独立 BM25 排名。按 Distractor、Pooled Context 顺序，固定 Smoke 20 题、seed 42、Top-10、1,200 码点及原 Prompt。最大输入上界分别为 2,025、1,987 Token。北京 Qwen3.8-Flash 关闭思考，每题每协议重新生成一次，未复用 B03 预测。
 - 40 次请求全部成功，预留、派发与结算一一对应。峰值并发 10，无重试、限流、未派发或未知用量。总耗时 9.372 秒，含排队和结算，不含预检和评分。累计预留 102,800 Token，实用 18,142（输入 16,866，输出 1,276），未超 80 次、205,600 Token、900 秒上限。名义费用 ¥0.016938，实付上限 ¥0，平台免费扣量与实际账单待核。
@@ -28,7 +40,7 @@
 
 ## Phase 1B · B03 首题真实验证 · 2026-12-26
 
-[PR #5](https://github.com/Anpunph/DeepRAG/pull/5) 已合并。工作分支 `feat/phase1b-online-smoke` 从远端 main 的 `11423ac6b60dac516cf28a5bc02e13c0845e09d5` 创建。B03 单题工程验收 **PASS**，待人工审核。尚未进入 B04。
+[PR #5](https://github.com/Anpunph/DeepRAG/pull/5) 已合并。工作分支 `feat/phase1b-online-smoke` 从远端 main 的 `11423ac6b60dac516cf28a5bc02e13c0845e09d5` 创建。B03 单题工程验收 **PASS**，随后通过 PR #6 合并。
 
 - 冻结 Smoke 首题，Distractor、E1 BM25、Top-10。重算排名和请求摘要与历史基线一致。装箱 1,190/1,200 码点，8 条可见句。北京 Qwen3.8-Flash 关闭思考，1 次实时请求，HTTP 200，0 重试。结构校验、引用回映、官方评分及独立诊断通过。离线复算 12 项一致，新增派发 0。
 - Answer 和 Joint 的 EM 均为 0，F1 均为 0.8。模型返回常用名，标准标注多一个名字词项。Supporting Facts 的 EM 和 F1 均为 1。两条引用分别支持出生日期与合作关系，覆盖全部两条标准证据。未据此重试或调参。仅有单题结果，不能推断整体质量。
@@ -284,7 +296,7 @@ uv run --locked --offline pytest tests --tb=short --data-root="$DEEPRAG_DATA_ROO
 | 时点 | 尚需确认 | 处理方式 |
 |---|---|---|
 | B03 后 | 单题已合并，实际账单待核 | 历史复算使用独立获批版本 |
-| B04–B05 后 | 真实 Smoke 完成，平台账单与免费扣量待核 | 等待人工审核和持久化授权，复核仅用离线回放 |
-| 2 | 向量/重排费用与版本、Milvus 形态、跨实例存储 | 经批准小批对齐精确检索、测试分片恢复、镜像和重启。条件不足保留精确基线，按规模与资源决定是否延期 ANN |
+| B04–B05 后 | 双协议已合并，平台账单与免费扣量待核 | 如需复核，按 README 使用 PR #7 合并版离线回放 |
+| 2 | 第一批开发授权、实际账户限额、可锁定模型版本和存储能力 | 设计合并并核验基准后按批授权。首选 Lite 对齐精确参照，按资源与瓶颈决定是否升级或延期 ANN |
 | 3–5 | 固定与自适应路径是否有效，拒答和证据阈值 | 在开发集和独立挑战集验证成本、覆盖与误拒，再冻结配置。优先双人，单人记录依据和偏差，未决项单列 |
 | 6–7 | 服务与工具版本、最终样本规模、批量预算及扩展实验 | 核对发行版和契约，复核 FlashRAG 排序与 CUDA 依赖。用户批准运行清单及费用后才解封 Final；P2 可推迟 |
