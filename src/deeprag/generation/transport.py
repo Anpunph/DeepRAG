@@ -1,7 +1,10 @@
-"""A single HTTPS exchange. B02 has no live release or credential-bearing CLI."""
+"""In-memory B02 exchanges or the single, pre-authorized B03 Beijing request."""
 
+import asyncio
+import hashlib
 import os
 import re
+import ssl
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,8 +12,10 @@ from typing import AsyncIterator, Awaitable, Callable, Mapping
 
 import httpx
 
-from deeprag.config import CONFIGS, TRUST, LLM, Settings
+from deeprag.config import B03_REQUEST, CONFIGS, TRUST, LLM, Settings
 from deeprag.data.contracts import DataError
+
+from .budget import CallLedger
 
 PATH = "/chat/completions"
 
@@ -51,41 +56,55 @@ def _credential(model: LLM, folder: Path, environment: Mapping[str, str]) -> str
     return token
 
 
-def _check_release(config: Settings) -> None:
+def _check_release(config: Settings, ledger: CallLedger | None = None) -> None:
     config.validate()
     if config.llm.model != TRUST["llm"][2]:
         raise DataError("MODEL_NOT_AUTHORIZED")
+    if config.experiment.mode == "online" and ledger is not None and config == ledger.config:
+        ledger.check_trial()
+        return
     if min(config.budget.max_requests, config.budget.max_total_tokens, config.budget.max_cost_cny) <= 0:
         raise DataError("BUDGET_EXHAUSTED")
-    # No B03 authorization, verified free-tier stop or tokenizer bound. YAML cannot grant release.
     raise DataError("ONLINE_NOT_AUTHORIZED")
 
 
-def _pool(model: LLM) -> httpx.AsyncHTTPTransport:
+def _pool(model: LLM, *, online: bool = False) -> httpx.AsyncHTTPTransport:
     limits = httpx.Limits(max_connections=model.concurrency, max_keepalive_connections=model.concurrency)
-    return httpx.AsyncHTTPTransport(retries=0, limits=limits, trust_env=False)
+    # Only the managed Cloud CONNECT relay is eligible. Never inherit arbitrary proxy URLs.
+    relay = None
+    if online:
+        relay = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+        if relay and relay.rstrip("/") != "http://proxy:8080":
+            raise DataError("UNTRUSTED_PROXY")
+    return httpx.AsyncHTTPTransport(retries=0, limits=limits, trust_env=False, proxy=relay,
+                                    verify=ssl.create_default_context() if online else True)
 
 
 @asynccontextmanager
-async def chat_session(config: Settings, *, mock: httpx.MockTransport | None = None
+async def chat_session(config: Settings, *, mock: httpx.MockTransport | None = None,
+                       ledger: CallLedger | None = None
                        ) -> AsyncIterator[Transport]:
-    """One client per run. Only a MockTransport can pass the B02 offline gate."""
+    """A live session requires a trial ledger and one fresh claim per dispatch."""
     config.validate()
     model = config.llm
     model.verify("llm")
     url = model.base_url + PATH
     if mock is None:
-        _check_release(config)
+        _check_release(config, ledger)
         token = _credential(model, CONFIGS.parent, os.environ)
-        backend = _pool(model)
+        backend = _pool(model, online=True)
         headers = {"Authorization": "Bearer " + token}
-    elif isinstance(mock, httpx.MockTransport):
+    elif isinstance(mock, httpx.MockTransport) and ledger is None and config.experiment.mode != "online":
         backend, headers = mock, {}
     else:
         raise DataError("UNTRUSTED_TRANSPORT")
     async with httpx.AsyncClient(transport=backend, follow_redirects=False, trust_env=False,
                                  timeout=model.timeout_seconds, headers=headers) as client:
         async def send(body: bytes) -> Reply:
+            if ledger is not None:
+                if hashlib.sha256(body).hexdigest() != B03_REQUEST:
+                    raise DataError("UNAUTHORIZED_DISPATCH")
+                await asyncio.to_thread(ledger.begin_dispatch)
             try:
                 async with client.stream("POST", url, content=body,
                                          headers={"Content-Type": "application/json"}) as response:

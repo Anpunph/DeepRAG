@@ -12,7 +12,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Iterator
 
-from deeprag.config import LLM, Settings
+from deeprag.config import B03_ROOT, B03_RUN, B03_SAMPLE, LLM, Settings, TrialApproval
 from deeprag.data.contracts import DataError, canonical, digest, outside_repo
 
 UNITS = 10_000_000_000
@@ -90,10 +90,10 @@ class Claim:
 
 
 class CallLedger:
-    """One database for all workers of one sealed simulation. Only normalized predictions may be checkpointed."""
+    """One database per run. Only normalized predictions may be checkpointed."""
 
     def __init__(self, folder: Path, config: Settings, manifest_digest: str,
-                 *, create: bool = False) -> None:
+                 *, create: bool = False, approval: TrialApproval | None = None) -> None:
         config.validate()
         if (outside_repo(folder) != folder.absolute() or not folder.is_dir()
                 or not re.fullmatch("[a-f0-9]{64}", manifest_digest)):
@@ -101,9 +101,20 @@ class CallLedger:
         self._lock = Lock()
         self._session = None
         self.config = config
-        self.path = folder.absolute() / "simulation.sqlite"
+        self.online = config.experiment.mode == "online"
+        self.read_only = self.online and approval is None
+        self.approval = approval
+        if self.online:
+            if folder != B03_ROOT / "runs" / B03_RUN:
+                raise DataError("INVALID_TRIAL_PATH")
+            if create or approval is not None:
+                self.check_trial()
+        elif approval is not None:
+            raise DataError("INVALID_TRIAL_MODE")
+        self.path = folder.absolute() / ("online.sqlite" if self.online else "simulation.sqlite")
+        stage = "B03-free-trial-v1" if self.online else "B02-simulation-v3"
         self.binding = canonical({"run": folder.name, "manifest": manifest_digest,
-                                  "stage": "B02-simulation-v3", **config.snapshot()})
+                                  "stage": stage, **config.snapshot()})
         self.identity = digest([str(self.path), self.binding.decode()])
         if create:
             try:
@@ -113,10 +124,25 @@ class CallLedger:
         with self._transaction(create):
             pass
 
+    def check_trial(self) -> None:
+        if not self.online or type(self.approval) is not TrialApproval:
+            raise DataError("ONLINE_NOT_AUTHORIZED")
+        self.config.validate()
+        self.approval.check()
+
     def _connect(self) -> sqlite3.Connection:
         if self.path.is_symlink() or not self.path.is_file():
             raise DataError("MISSING_CALL_LEDGER")
-        db = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, check_same_thread=False)
+        mode = "?mode=rw"
+        if self.read_only:
+            # Under the run lock, only replay a fully checkpointed ledger. Immutable
+            # SQLite reads leave even the historical WAL/SHM sidecars untouched.
+            for suffix in ("-wal", "-journal"):
+                sidecar = self.path.with_name(self.path.name + suffix)
+                if sidecar.is_symlink() or sidecar.exists() and sidecar.stat().st_size:
+                    raise DataError("RECONCILIATION_REQUIRED")
+            mode = "?mode=ro&immutable=1"
+        db = sqlite3.connect(self.path.as_uri() + mode, uri=True, check_same_thread=False)
         db.row_factory = sqlite3.Row
         return db
 
@@ -141,7 +167,7 @@ class CallLedger:
                 if create:
                     db.execute("PRAGMA journal_mode=WAL")
                 with db:
-                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("BEGIN" if self.read_only else "BEGIN IMMEDIATE")
                     if create:
                         db.execute("""CREATE TABLE run (
                             binding BLOB NOT NULL, attempts INTEGER DEFAULT 0, completion BLOB)""")
@@ -151,6 +177,8 @@ class CallLedger:
                             started REAL, state TEXT, tokens INTEGER, amount INTEGER, http INTEGER,
                             reason TEXT, elapsed_ns INTEGER, usage TEXT, retry_at REAL,
                             wait_ns INTEGER, result BLOB, seal TEXT, UNIQUE(sample, attempt))""")
+                        if self.online:
+                            db.execute("ALTER TABLE calls ADD COLUMN dispatched INTEGER DEFAULT 0")
                     if [r[0] for r in db.execute("SELECT binding FROM run")] != [self.binding]:
                         raise DataError("CALL_RUN_MISMATCH")
                     yield db
@@ -208,6 +236,14 @@ class CallLedger:
         key = digest(sample)
         cap, model = self.config.budget, self.config.llm
         tokens, amount = upper_bound(model)
+        nominal_limit = int(Decimal(str(cap.max_cost_cny)) * UNITS)
+        if self.online:
+            self.check_trial()
+            if sample != B03_SAMPLE or cap.max_cost_cny != 0 or tokens != 2570:
+                raise DataError("INVALID_TRIAL_SCOPE")
+            # The platform hard stop protects the zero paid cap. Still cap nominal exposure
+            # independently, and keep the entire reservation on uncertain usage.
+            nominal_limit = cap.max_requests * amount
         with self._transaction() as db:
             now = time.time()
             last = db.execute("SELECT * FROM calls WHERE sample=? ORDER BY attempt DESC LIMIT 1",
@@ -238,7 +274,7 @@ class CallLedger:
             if pending:
                 raise DataError("RECONCILIATION_REQUIRED")
             if (n >= cap.max_requests or used + tokens > cap.max_total_tokens
-                    or spent + amount > int(Decimal(str(cap.max_cost_cny)) * UNITS)):
+                    or spent + amount > nominal_limit):
                 raise DataError("BUDGET_EXHAUSTED")
             if active >= model.concurrency:
                 raise DataError("LOCAL_RATE_LIMIT")
@@ -251,6 +287,16 @@ class CallLedger:
                 VALUES (?,?,?,?,'reserved',?,?)""", (key, fingerprint, attempt, now, tokens, amount))
             db.execute("UPDATE run SET attempts=attempts+1")
             return Claim(row.lastrowid, attempt, fingerprint, self.identity)
+
+    def begin_dispatch(self) -> None:
+        """Consume a reserved send once, even across client recreation or a crash."""
+        self.check_trial()
+        with self._transaction() as db:
+            sent = db.execute("""UPDATE calls SET dispatched=1
+                WHERE number=(SELECT attempts FROM run WHERE completion IS NULL)
+                AND sample=? AND state='reserved' AND dispatched=0""", (digest(B03_SAMPLE),))
+            if sent.rowcount != 1:
+                raise DataError("UNAUTHORIZED_DISPATCH")
 
     def finish(self, claim: Claim, *, reason: str, http: int | None, elapsed_ns: int,
                usage: Usage | None, retry_delay: float | None = None,

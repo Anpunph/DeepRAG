@@ -13,6 +13,12 @@ from deeprag.data.contracts import DataError, digest
 
 CONFIGS = Path(__file__).resolve().parents[2] / "configs"
 PROTOCOL = {"pooled_context": "Pooled", "distractor": "Distractor"}
+# One approval, independent of user-editable YAML and run names.
+B03_ROOT = Path("/workspace/deeprag-data")
+B03_RUN = "b03-smoke-first-distractor-v1"
+B03_SAMPLE = "6ddc898e59240994c28145285507afe1718366c00434751fd1b8d6e13ecc9203"
+B03_REQUEST = "ee284d80238ebd7ce1f7f19e89bb618fb44f11522447a887e2056467370f7dc6"
+B03_PROFILE = "049693560d57d5abad1c8b8dbd3d3829f201369ab95ea9cb40627aa23c200fbb"
 # Trust anchors, independent of the selected values in YAML.
 TRUST = {
     "llm": ("dashscope", "https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1",
@@ -118,6 +124,22 @@ class Budget:
 
 
 @dataclass(frozen=True)
+class TrialApproval:
+    """Operator attestations for the current B03 session. Never loaded from YAML."""
+
+    free_tokens: int
+    stop_on_exhaustion: bool
+    usage_and_data_authorized: bool
+    credential_confirmed: bool
+
+    def check(self) -> None:
+        if (type(self.free_tokens) is not int or self.free_tokens < 5140
+                or self.stop_on_exhaustion is not True or self.usage_and_data_authorized is not True
+                or self.credential_confirmed is not True):
+            raise DataError("TRIAL_NOT_CONFIRMED")
+
+
+@dataclass(frozen=True)
 class Evaluation:
     top_k_values: tuple[int, ...]
 
@@ -174,6 +196,10 @@ class Settings:
                 or self.context.budget_unit != "unicode_codepoints" or not 1 <= self.context.budget <= 10**6):
             raise DataError("INVALID_RETRIEVAL")
         e, cap = self.experiment, self.budget
+        if e.mode == "online":
+            if self.snapshot()["effective_config_sha256"] != B03_PROFILE:
+                raise DataError("B03_PROFILE_MISMATCH")
+            return
         if (e.mode not in ("mock", "retrieval_only") or e.protocol not in PROTOCOL
                 or e.dataset != "smoke" or e.seed != 42 or self.output != Output(True, True, False)
                 or not 0 <= cap.max_requests <= 10**6 or not 0 <= cap.max_total_tokens <= 10**12
@@ -240,6 +266,8 @@ def load_config(folder: Path = CONFIGS) -> Settings:
                 raise DataError("CONFIG_SECTIONS")
             raw.update(doc)
         settings = _decode(Settings, raw)
+        if settings.experiment.mode == "online":
+            raise DataError("ONLINE_NOT_AUTHORIZED")
         settings.validate()
         return settings
     except (OSError, ValueError, OverflowError, RecursionError, yaml.YAMLError):
@@ -247,6 +275,16 @@ def load_config(folder: Path = CONFIGS) -> Settings:
 
 
 SETTINGS = load_config()
+
+
+def b03_config() -> Settings:
+    """Only the pre-approved overrides. max_cost_cny caps paid, not nominal, CNY."""
+    config = replace(SETTINGS, llm=replace(SETTINGS.llm, concurrency=1),
+                     experiment=replace(SETTINGS.experiment, mode="online", protocol="distractor"),
+                     budget=Budget(2, 5140, 0.0))
+    config.validate()
+    return config
+
 
 if __name__ == "__main__":
     print(json.dumps(SETTINGS.snapshot(), sort_keys=True, indent=2))
