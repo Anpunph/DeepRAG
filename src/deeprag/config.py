@@ -311,3 +311,40 @@ def b04_config() -> Settings:
 
 if __name__ == "__main__":
     print(json.dumps(SETTINGS.snapshot(), sort_keys=True, indent=2))
+
+
+@dataclass(frozen=True)
+class DensePlan:
+    strategy: str
+    mode: str
+    depth: int
+    metric: str
+    index: str
+    rpm: int
+    tpm: int
+    max_requests: int
+    max_total_tokens: int
+    timeout_seconds: int
+    deadline_seconds: int
+    max_retries: int
+    max_cost_cny: int
+
+
+def dense_plan(folder: Path = CONFIGS) -> DensePlan:
+    """Separate schema so the frozen Phase 1 profiles retain their byte identity."""
+    path = folder / "dense.yaml"
+    try:
+        if path.is_symlink() or path.stat().st_size > 65536:
+            raise DataError("INVALID_CONFIG_FILE")
+        plan = _decode(DensePlan, yaml.load(path.read_text(encoding="utf-8"), Loader=_Strict))
+    except (OSError, ValueError, RecursionError, yaml.YAMLError):
+        raise DataError("INVALID_CONFIG") from None
+    if (plan.strategy != "dense" or plan.mode != "retrieval_only" or plan.depth != 50
+            or plan.metric != "COSINE" or plan.index != "FLAT" or plan.max_cost_cny != 0
+            or not 1 <= plan.rpm <= 120 or not 1 <= plan.tpm <= 200000
+            or not 1 <= plan.max_requests <= 400 or not 1 <= plan.max_total_tokens <= 400000
+            or not 1 <= plan.timeout_seconds <= 60 or not 1 <= plan.deadline_seconds <= 1800
+            or not 0 <= plan.max_retries <= 1 or SETTINGS.embedding.concurrency > 4
+            or SETTINGS.embedding.batch_size > 32):
+        raise DataError("INVALID_DENSE_PLAN")
+    return plan

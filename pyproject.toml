@@ -5,9 +5,14 @@ description = "Reproducible HotpotQA data preparation for DeepRAG"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "httpx>=0.28.1,<0.29",
+    "milvus-lite==2.4.12",
+    "numpy>=2,<3",
     "pyarrow>=21,<26",
+    "pymilvus==2.6.15",
     "pyyaml>=6.0.2,<7",
     "rank-bm25==0.2.2",
+    "setuptools>=75,<81",
+    "tokenizers==0.22.2",
     "ujson>=5.10,<6",
 ]
 

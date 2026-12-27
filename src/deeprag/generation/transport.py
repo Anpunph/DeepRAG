@@ -13,7 +13,7 @@ from typing import AsyncIterator, Awaitable, Callable, Mapping
 
 import httpx
 
-from deeprag.config import B03_REQUEST, CONFIGS, TRUST, LLM, Settings
+from deeprag.config import B03_REQUEST, CONFIGS, TRUST, LLM, Service, Settings
 from deeprag.data.contracts import DataError
 
 from .budget import CallLedger, Claim
@@ -69,7 +69,7 @@ def _check_release(config: Settings, ledger: CallLedger | None = None) -> None:
     raise DataError("ONLINE_NOT_AUTHORIZED")
 
 
-def _pool(model: LLM, *, online: bool = False) -> httpx.AsyncHTTPTransport:
+def _pool(model: Service, *, online: bool = False) -> httpx.AsyncHTTPTransport:
     limits = httpx.Limits(max_connections=model.concurrency, max_keepalive_connections=model.concurrency)
     # Only the managed Cloud CONNECT relay is eligible. Never inherit arbitrary proxy URLs.
     relay = None

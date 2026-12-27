@@ -184,7 +184,7 @@ export_hotpot(predictions: Sequence[Prediction], manifest: SplitManifest) -> Off
 
 ### 3.1 Phase 2 检索边界
 
-以下是[三批任务](TASKS.md#phase-2-多路召回与检索优化)的接口设计，尚未实现。沿用[上游核查](UPSTREAM_ANALYSIS.md)的 PyMilvus 单路搜索与本地融合路线。E1 保留上面的词项匹配规则。新策略使用第 2.5 节的异步接口，`Candidate` 以 [Hit](../src/deeprag/retrieval/bm25.py) 为主体，来源明细独立保存。`Retriever.search(query, scope, top_k, ctx)` 核验范围后调用已绑定索引的 `search(query, top_k)`。入口要求 K 为正整数，按连续名次返回至多 K 个不同命中，空榜、候选不足和失败分开记录，不填充。
+以下是[三批任务](TASKS.md#phase-2-多路召回与检索优化)的接口设计。第一批已实现独立检索，后两批保留为设计。沿用[上游核查](UPSTREAM_ANALYSIS.md)的 PyMilvus 单路搜索与本地融合路线。E1 保留上面的词项匹配规则。新策略使用第 2.5 节的异步接口，`Candidate` 以 [Hit](../src/deeprag/retrieval/bm25.py) 为主体，来源明细独立保存。`Retriever.search(query, scope, top_k, ctx)` 核验范围后调用已绑定索引的 `search(query, top_k)`。入口要求 K 为正整数，按连续名次返回至多 K 个不同命中，空榜、候选不足和失败分开记录，不填充。
 
 | 现有限制 | 拟议改动与权限 |
 |---|---|
@@ -197,10 +197,14 @@ export_hotpot(predictions: Sequence[Prediction], manifest: SplitManifest) -> Off
 
 ### 3.2 向量与精确检索
 
+**第一批实施**。沿用 Phase 1 的受限 worker 和默认 BM25 配置。[Dense 独立配置](../configs/dense.yaml)经同一严格解码器校验。可信运行器从摘要固定的 A06 产物构造可见投影，以语料、索引、问题摘要绑定当前查询。BM25 在原受限进程执行，Dense 由受信代码调用绑定的本地库，矩阵只做同一集合的独立数值复核。标签、别名和标注侧表只在可信侧处理。封榜后独立评分。
+
 **P2-01** 沿用 `EmbeddingAdapter.embed(texts, role, ctx)`。Query 用原问题，Document 用 [Chunk](../src/deeprag/retrieval/chunks.py) 的可见索引文本，标题一次，原句按序以空格连接。首版不加前缀、不改大小写。按角色分别拒绝空白项，验证模型长度、批条数及总量，超长单项阻止该计划，禁止静默截断。按[服务契约](#34-siliconflow-服务核查)发出文本数组。
 
 - 要求响应条数等于输入条数，整数 index 恰好覆盖 0 到 n−1，拒绝布尔、缺失、重复、越界。允许乱序，先按 index 复原，再按本地映射展开重复文本。核对模型身份、用量，逐向量检查 1,024 维及有限实数。转 float32 后再查溢出、非有限值与零范数，按 L2 归一化并复核单位范数（首版绝对误差 ≤ 1e-5），整批通过方可发布。
 - 按第 7 节以规范序列化的内容摘要查向量缓存。在同一权限域内仅相同角色、同版同文共享计算，保留不同块的独立身份。分片附有序键、形状、dtype 和字节摘要，续跑核验分片和账本后只补缺失项。服务商、模型、维度、归一化或共同预处理改变时重算两侧向量、重建索引。只改查询处理则仅失效查询向量及下游。只改文档则复用未变向量，重建受影响的索引版本。不可锁定的模型遵循第 7 节的批次隔离。
+
+[实际向量化](../src/deeprag/experiments/vectorize.py)限制在单一授权批次。同一角色、同一授权域去重不改变文档或查询身份。模型版本不可锁定，不跨批复用不透明版本。固定 [BAAI 分词器](https://huggingface.co/BAAI/bge-m3/blob/5617a9f61b028005a4858fdac845db406aefb181/tokenizer.json)（MIT，只加载已校验 JSON，禁用截断和填充）。本地计入特殊标记，单项预留 `ceil(1.1 × tokens) + 8`，按 32 条或预留累计 8,192 先到者分批。后者是保守工程限制。SQLite 独占写锁与事务将调用结算和有序小端 float32 分片一并发布。原始预留、失败、结算和指纹留痕。第 51、52 次 429 的例外仅对原计划和两条不可变收据生效，经负责人向平台核实为零用量后才允许各重试一次，保留原状态及摘要，账本读取时附加核账结论。其他未知状态仍阻断。
 
 **P2-02** 当前实例 Linux x86_64，CPU 配额 4 核、内存上限 32 GiB、可用盘约 60 GiB。Development 共享池 1,687 块的原始向量约 6.59 MiB，未含索引、进程和构建峰值。先选单机 Milvus Lite 文件库。获批实施时锁定客户端与后端，核实平台、FLAT、COSINE、过滤和重启能力。需要多进程共享、服务化、Lite 不支持的索引或一致性能力时再申请 Standalone 及持久卷，重建要求见第 7 节。不能启动只交付矩阵参照，Milvus 单列受阻。
 
@@ -227,6 +231,8 @@ export_hotpot(predictions: Sequence[Prediction], manifest: SplitManifest) -> Off
 本地保存批内 `index → 池位置 → chunk_id`，按 P2-01 的整数全集规则检查，另验 `relevance_score` 为有限实数。重排缓存按第 7 节再绑定批次边界及服务切分参数。回映后保存重排前后名次、变化和分数，得分仅用于排序。每批请求记用量、耗时和失败，逐题汇总全池成本避免重复记账。失败不以原序冒充重排。
 
 **统一校验**。[flow._validate_ranking](../src/deeprag/experiments/flow.py) 与 [evaluation/retrieval.py](../src/deeprag/evaluation/retrieval.py) 当前均要求 `(-score, chunk_id)`。拟共用按清单版本分派的纯函数，代码和策略白名单选契约，不能让预测自选。旧 E1 保持原判定。新单路和 RRF 也按分降序，同分按块 ID 升序。重排契约 `rerank-order-v1` 从已封存的融合池重建父名次，校验池摘要和完整重排榜的一一置换，按 `(-原始重排分, 父池连续名次, chunk_id)` 排序后截取。拒绝未知契约、伪造父排名、非有限值和跨域记录，不加微扰。逐阶段快照附 `requested_depth, actual_depth, exhaustive, order_version, parent_digest`。父池内全排只表示对该池完整。
+
+[Lite 适配器](../src/deeprag/retrieval/lite.py)使用 PyMilvus 2.6.15 和 Milvus Lite 2.4.12。对缺键增量写入，冲突值或错误版本拒绝复用。受损库隔离保留，从已校验的分片向新的空目录逐作用域 `stage`，关闭后重开 `verify`，核对全榜与原生 Top-K。只在全部作用域通过后发布 `active.json`。原始全榜、矩阵排序、Top-10/50 直接检索和错位记录分别保存。不可自动覆盖旧库、补发远程请求或以矩阵替代后端。
 
 **历史隔离**。BM25 版本生成不变，Dense 版本按第 2.4 节再绑定向量清单与后端构建参数。融合和重排结果身份绑定两路索引、输入榜摘要、作用域、策略和排序契约，候选深度变化只失效相关下游，不重建无关索引。E3/E4 用同一封存父池，不共享最终预测。新运行独立记录基准、源码、锁、配置、数据、模型及依赖摘要，跨版只读复算，禁止跨版续跑。
 

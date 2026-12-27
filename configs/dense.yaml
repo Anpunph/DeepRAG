@@ -1,0 +1,14 @@
+# P2-01–03 only. These ceilings do not grant network access.
+strategy: dense
+mode: retrieval_only
+depth: 50
+metric: COSINE
+index: FLAT
+rpm: 120
+tpm: 200000
+max_requests: 400
+max_total_tokens: 400000
+timeout_seconds: 60
+deadline_seconds: 1800
+max_retries: 1
+max_cost_cny: 0
