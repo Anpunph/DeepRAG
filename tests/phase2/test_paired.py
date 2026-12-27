@@ -150,3 +150,38 @@ def test_unapproved_reader_rejected(scoring, monkeypatch):
     with pytest.raises(DataError, match="WRONG_COMPARISON"):
         ev.score(False)
     assert not ev.SCORES.exists()
+
+
+def test_two_order_gates_trust_only_sealed_parent():
+    from deeprag.evaluation.retrieval import score_queries
+    from deeprag.experiments.flow import _validate_ranking
+    from deeprag.retrieval.order import RERANK, Parent
+
+    meta, labels, scopes, [prediction], _, _ = fixture()
+    chunks = {"scope": scopes["scope"]["catalog"]}
+    bundle = {"queries": {"key": {"scope": "scope"}}, "scopes": scopes}
+    a, b = sorted(chunks["scope"])
+    ordered = ((b, .5), (a, .1))
+    parent = Parent(ordered, digest(ordered))
+    prediction.update(ranking=[[b, .3], [a, .3]], order_version=RERANK)
+
+    def flow(p):
+        _validate_ranking(bundle, chunks, prediction, contract=RERANK, parent=p)
+
+    def evaluation(p):
+        score_queries(meta["participants"], labels, scopes, [prediction], contract=RERANK,
+                      parents={"key": p})
+
+    for validate in (flow, evaluation):
+        validate(parent)
+        for bad in (None, replace(parent, checksum="forged"), replace(parent, ordered=ordered[::-1])):
+            with pytest.raises(DataError):
+                validate(bad)
+        prediction["ranking"].reverse()
+        with pytest.raises(DataError):
+            validate(parent)
+        prediction["ranking"].reverse()
+    with pytest.raises(DataError):
+        _validate_ranking(bundle, chunks, prediction)
+    with pytest.raises(DataError):
+        score_queries(["key"], labels, scopes, [prediction])

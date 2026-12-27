@@ -348,3 +348,43 @@ def dense_plan(folder: Path = CONFIGS) -> DensePlan:
             or SETTINGS.embedding.batch_size > 32):
         raise DataError("INVALID_DENSE_PLAN")
     return plan
+
+
+@dataclass(frozen=True)
+class HybridPlan:
+    mode: str
+    bm25_depth: int
+    dense_depth: int
+    rrf_k: int
+    pool_size: int
+    top_k: int
+    batch_size: int
+    concurrency: int
+    rpm: int
+    tpm: int
+    spacing_ms: int
+    max_requests: int
+    max_total_tokens: int
+    timeout_seconds: int
+    deadline_seconds: int
+    max_retries: int
+    max_cost_cny: int
+
+
+def hybrid_plan(folder: Path = CONFIGS) -> HybridPlan:
+    path = folder / "hybrid.yaml"
+    try:
+        if path.is_symlink() or path.stat().st_size > 65536:
+            raise DataError("INVALID_CONFIG_FILE")
+        p = _decode(HybridPlan, yaml.load(path.read_text(encoding="utf-8"), Loader=_Strict))
+    except (OSError, ValueError, RecursionError, yaml.YAMLError):
+        raise DataError("INVALID_CONFIG") from None
+    if (p.mode != "retrieval_only" or (p.bm25_depth, p.dense_depth, p.rrf_k, p.pool_size,
+                                      p.top_k, p.batch_size) != (50, 50, 60, 50, 10, 50)
+            or not 1 <= p.concurrency <= 4 or not 1 <= p.rpm <= 120 or not 1 <= p.tpm <= 200000
+            or not 0 <= p.spacing_ms <= 60000 or not 1 <= p.max_requests <= 300
+            or not 1 <= p.max_total_tokens <= 1000000 or not 1 <= p.timeout_seconds <= 60
+            or not 1 <= p.deadline_seconds <= 1800 or not 0 <= p.max_retries <= 1
+            or p.max_cost_cny != 0):
+        raise DataError("INVALID_HYBRID_PLAN")
+    return p

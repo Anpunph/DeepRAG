@@ -1,0 +1,18 @@
+# P2-04/05 only. No online authority is granted by this file.
+mode: retrieval_only
+bm25_depth: 50
+dense_depth: 50
+rrf_k: 60
+pool_size: 50
+top_k: 10
+batch_size: 50
+concurrency: 4
+rpm: 120
+tpm: 200000
+spacing_ms: 1500
+max_requests: 300
+max_total_tokens: 1000000
+timeout_seconds: 60
+deadline_seconds: 1800
+max_retries: 1
+max_cost_cny: 0
