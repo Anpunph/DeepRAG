@@ -7,7 +7,7 @@ import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from time import monotonic
+from time import monotonic, perf_counter_ns
 
 from deeprag.data.contracts import DataError, canonical
 from deeprag.generation.offline import GenerationRequest, GenerationResult, Mock
@@ -82,6 +82,11 @@ def serve() -> None:
             if set(row) != set(GenerationRequest.__slots__):
                 raise DataError("UNSAFE_GENERATION_INPUT")
             _reply(asdict(engine.generate(GenerationRequest(**row))))
+        elif set(row) == {"question", "top_k"}:
+            start = perf_counter_ns()
+            hits = engine.search(row["question"], row["top_k"])
+            elapsed = perf_counter_ns() - start
+            _reply({"ranking": [[h.chunk_id, h.score] for h in hits], "ns": elapsed})
         elif set(row) == {"question"}:
             hits = engine.search(row["question"], len(engine.chunks))
             _reply({"ranking": [[h.chunk_id, h.score] for h in hits]})
