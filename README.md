@@ -2,7 +2,9 @@
 
 DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文档累积证据、给出句级引用并在证据不足时拒答的问答系统。以 HotpotQA 为第一套基准，分别考察检索是否找全证据、答案是否正确，以及额外调用是否值得。
 
-**Phase 1A 支持离线检索、确定性 Mock 和官方脚本复算。** A01–A09 已合并。Phase 1B 已用 Qwen3.8-Flash 完成 B03 单题及 B04–B05 双协议真实问答、官方评分和断网复算。真实批次限冻结 Smoke 20 题，每题按两个协议各生成一次，默认仍离线。HotpotQA 固定分片保留全部 7,405 条记录，唯一越界 ERROR 仅在准入时隔离。逐题与共享池检索已覆盖 Smoke 20 和 Development 100，Mock 链路仅验证 Smoke。Final 500 保持封存，Reserve 6,784 未参与。实测结果见[进度记录](docs/PROGRESS.md)。
+**Phase 1A 支持离线检索、确定性 Mock 和官方脚本复算。** A01–A09 已合并。Phase 1B 已合并，使用 Qwen3.8-Flash 完成 B03 单题及 B04–B05 双协议真实问答、官方评分和断网复算。真实批次限冻结 Smoke 20 题，每题按两个协议各生成一次，默认仍离线。HotpotQA 固定分片保留全部 7,405 条记录，唯一越界 ERROR 仅在准入时隔离。逐题与共享池检索已覆盖 Smoke 20 和 Development 100，Mock 链路仅验证 Smoke。Final 500 保持封存，Reserve 6,784 未参与。实测结果见[进度记录](docs/PROGRESS.md)。
+
+**Phase 2 设计方向已确认，开发待授权。** 第一批规划向量缓存、Milvus 精确检索与 Dense 召回，第二批再比较融合和重排。参见[接口与权限](docs/DESIGN.md#31-phase-2-检索边界)、[三批任务](docs/TASKS.md#phase-2-多路召回与检索优化)和[检索实验](docs/EVALUATION_PLAN.md#phase-2-检索对照)。新策略尚未实现。`retrieval_only` 只排除生成，远程向量化和重排须另行授权。完全离线回放只读已有产物，不发起检索或模型请求。
 
 ## Phase 1B 配置与离线验收
 
@@ -42,7 +44,7 @@ PYTHONPATH=src .venv/bin/python -m deeprag.experiments.batch dry-run
 
 仅在[批量准入条件](docs/BUSINESS_LLM.md#b04-双协议准入)全部满足时，使用同一模块的 `online --plan <预检摘要> --confirmed-free-tokens <已核实余额下限> --stop-enabled --usage-and-data-authorized --credential-confirmed`。仅首次启动使用 online。恢复用 `resume` 和相同参数，禁止另起目录或清空账本。未知用量须先核账。
 
-本批次已完成，复核只需使用下方的 `replay`，无需重新生成或写入评分。以下命令均不调用模型。产物位于仓库外 `runs/b04-e1-smoke-paired-v1/`。中断批次按固定分母报告缺失，不计作完成基线。
+本批次已完成。后续源码变化时，须用独立检出的 PR #7 合并版 `9b409278ec5d18415e9d96ce264d96d2d0a77a0a` 及对应依赖锁。复核只需使用下方的 `replay`，无需重新生成或写入评分。以下命令均不调用模型。产物位于仓库外 `runs/b04-e1-smoke-paired-v1/`。中断批次按固定分母报告缺失，不计作完成基线。
 
 ```bash
 export PYTHONPATH=src
@@ -204,8 +206,8 @@ SUMS
 | 版本 | 交付目标 | 当前状态 |
 |---|---|---|
 | v0.1 · Phase 1A | 数据、句级映射、BM25、检索评测、官方评分适配与 Mock | [A01–A09](docs/TASKS.md) 离线验收通过并已合并 |
-| v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | B03 已合并，B04–B05 双协议验收状态见[进度](docs/PROGRESS.md) |
-| v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | 规划 |
+| v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | [PR #7](https://github.com/Anpunph/DeepRAG/pull/7) 已合并，[双协议 Smoke 验收通过](docs/PROGRESS.md) |
+| v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | [专项设计](docs/TASKS.md#phase-2-多路召回与检索优化)，开发待授权 |
 | v0.3 · Phase 3–4 | 改写、分解、固定与自适应多跳 | 规划 |
 | v0.4 · Phase 5 | 证据充分性、补检、引用验证和拒答 | 规划 |
 | v1.0 · Phase 6–7 | API 与工具接入、可靠性、实验及案例交付 | 规划 |
