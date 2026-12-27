@@ -1,10 +1,11 @@
-"""In-memory B02 exchanges or the single, pre-authorized B03 Beijing request."""
+"""In-memory B02 exchanges or approved, ledger-bound real-time Beijing requests."""
 
 import asyncio
 import hashlib
 import os
 import re
 import ssl
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,7 +16,7 @@ import httpx
 from deeprag.config import B03_REQUEST, CONFIGS, TRUST, LLM, Settings
 from deeprag.data.contracts import DataError
 
-from .budget import CallLedger
+from .budget import CallLedger, Claim
 
 PATH = "/chat/completions"
 
@@ -27,7 +28,7 @@ class Reply:
     retry_after: str | None = None
 
 
-Transport = Callable[[bytes], Awaitable[Reply]]
+Transport = Callable[[bytes], Awaitable[Reply]] | Callable[[bytes, Claim], Awaitable[Reply]]
 
 
 class NotSent(Exception):
@@ -82,7 +83,7 @@ def _pool(model: LLM, *, online: bool = False) -> httpx.AsyncHTTPTransport:
 
 @asynccontextmanager
 async def chat_session(config: Settings, *, mock: httpx.MockTransport | None = None,
-                       ledger: CallLedger | None = None
+                       ledger: CallLedger | None = None, stop: asyncio.Event | None = None
                        ) -> AsyncIterator[Transport]:
     """A live session requires a trial ledger and one fresh claim per dispatch."""
     config.validate()
@@ -100,11 +101,16 @@ async def chat_session(config: Settings, *, mock: httpx.MockTransport | None = N
         raise DataError("UNTRUSTED_TRANSPORT")
     async with httpx.AsyncClient(transport=backend, follow_redirects=False, trust_env=False,
                                  timeout=model.timeout_seconds, headers=headers) as client:
-        async def send(body: bytes) -> Reply:
+        async def send(body: bytes, claim: Claim | None = None) -> Reply:
             if ledger is not None:
-                if hashlib.sha256(body).hexdigest() != B03_REQUEST:
+                fingerprint = hashlib.sha256(body).hexdigest()
+                if not ledger.batch and fingerprint != B03_REQUEST:
                     raise DataError("UNAUTHORIZED_DISPATCH")
-                await asyncio.to_thread(ledger.begin_dispatch)
+                await asyncio.to_thread(ledger.begin_dispatch, claim, fingerprint)
+                # An earlier in-flight peer may have stopped the batch during the SQL await.
+                if ledger.batch and (stop is not None and stop.is_set() or ledger.remaining() <= 0):
+                    raise DataError("DISPATCH_STOPPED")
+            begin = time.time_ns()
             try:
                 async with client.stream("POST", url, content=body,
                                          headers={"Content-Type": "application/json"}) as response:
@@ -120,5 +126,8 @@ async def chat_session(config: Settings, *, mock: httpx.MockTransport | None = N
                 raise TimeoutError from None
             except httpx.HTTPError:
                 raise DataError("TRANSPORT_UNKNOWN") from None
+            finally:
+                if ledger is not None and ledger.batch and claim is not None:
+                    ledger.http_intervals[claim.number] = (begin, time.time_ns())
 
         yield send

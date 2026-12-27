@@ -71,6 +71,32 @@ def trial_request(request: GenerationRequest, config: Settings) -> dict:
     return body
 
 
+def batch_bound(body: dict) -> int:
+    """Bound the variable ChatML field by UTF-8 bytes. Charge the entire verified
+    B03 input for the identical fixed template plus the original formatting slack.
+    """
+    system, user = body["messages"]
+    frame = {**body, "messages": [system, {"role": user["role"]}]}
+    if (set(user) != {"role", "content"} or
+            digest(frame) != "5c73d99b2fe79cdfd67a24478bfa6dec5b5733caf3cd22b42f9115089b10fcd7"):
+        raise DataError("B04_FRAME_CHANGED")
+    return 466 + len(user["content"].encode("utf-8")) + 64
+
+
+def _citation_counts(result: GenerationResult, allowed: tuple[str, ...]) -> dict:
+    """Retain legal IDs and counts only. Invalid output never repairs official SP."""
+    try:
+        obj = json.loads(result.text, object_pairs_hook=_object, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return {}
+    refs = obj.get("citations") if isinstance(obj, dict) else None
+    if not isinstance(refs, list):
+        return {}
+    valid = list(dict.fromkeys(r for r in refs if isinstance(r, str) and r in allowed))
+    invalid = {json.dumps(r, sort_keys=True) for r in refs if r not in allowed}
+    return {"valid_refs": valid, "invalid_count": len(invalid)}
+
+
 def _decode(reply: Reply) -> dict:
     try:
         obj = json.loads(reply.body.decode("utf-8"), object_pairs_hook=_object,
@@ -139,7 +165,8 @@ class QwenAdapter:
             raise DataError("INVALID_SCOPE")
         if ledger.online:
             _check_release(ledger.config, ledger)
-            if sample_id != B03_SAMPLE or live is None or simulate is not None:
+            approved = sample_id in ledger.requests if ledger.batch else sample_id == B03_SAMPLE
+            if not approved or live is None or simulate is not None:
                 raise DataError("INVALID_TRIAL_SCOPE")
         elif live is not None:
             raise DataError("INVALID_TRIAL_MODE")
@@ -157,6 +184,13 @@ class QwenAdapter:
 
     def prepare(self, request: GenerationRequest) -> tuple[bytes, str]:
         config = self.ledger.config
+        if self.ledger.batch:
+            body = build_request(request, config)
+            fingerprint = digest(body)
+            if (self.ledger.requests.get(self.sample) != fingerprint
+                    or batch_bound(body) > config.llm.max_input_tokens):
+                raise DataError("UNAPPROVED_REQUEST")
+            return canonical(body), fingerprint
         body = trial_request(request, config) if self.ledger.online else build_request(request, config)
         fingerprint = digest({"adapter": ONLINE_VERSION if self.ledger.online else VERSION,
                               "scope": self.scope, "request": body,
@@ -177,6 +211,8 @@ class QwenAdapter:
                 claim = await asyncio.to_thread(self.ledger.reserve, self.sample, fingerprint)
             except RateWait as wait:
                 begin = time.monotonic_ns()
+                if self.ledger.batch and wait.seconds >= self.ledger.remaining():
+                    raise DataError("DEADLINE_EXCEEDED") from None
                 if stop is None:
                     await asyncio.sleep(wait.seconds)
                 else:
@@ -192,8 +228,11 @@ class QwenAdapter:
                 if stop and stop.is_set():
                     usage = Usage(0, 0, 0, 0)
                     raise DataError("DISPATCH_STOPPED")
-                async with asyncio.timeout(model.timeout_seconds):
-                    outgoing = self.transport(payload)
+                timeout = model.timeout_seconds
+                if self.ledger.batch:
+                    timeout = min(timeout, self.ledger.remaining())
+                async with asyncio.timeout(timeout):
+                    outgoing = self.transport(payload, claim) if self.ledger.batch else self.transport(payload)
                     reply = await outgoing if inspect.isawaitable(outgoing) else outgoing
                 obj = _decode(reply)
                 if reply.status != 200:
@@ -221,6 +260,8 @@ class QwenAdapter:
                         prediction = {"answer": parsed.answer, "citations": parsed.citations}
                         if self.ledger.online:
                             prediction["mode"] = parsed.mode
+                        if self.ledger.batch and parsed.error == "UNKNOWN_CITATION":
+                            prediction.update(_citation_counts(result, request.allowed))
             except NotSent:
                 usage = Usage(0, 0, 0, 0)
                 reason = "CONNECT_FAILED"
@@ -230,8 +271,12 @@ class QwenAdapter:
                 reason = "TRANSPORT_UNKNOWN"
             except DataError as exc:
                 reason = exc.code
+                if self.ledger.batch and reason == "DISPATCH_STOPPED":
+                    usage = Usage(0, 0, 0, 0)
             delay = _backoff(reason, reply, model.timeout_seconds)
-            if stop and (usage is None or reason in {"AUTH_FAILED", "FORBIDDEN", "REDIRECT_DENIED"}):
+            if stop and (usage is None or reason in {"AUTH_FAILED", "FORBIDDEN", "REDIRECT_DENIED"}
+                         or self.ledger.batch and (usage.prompt > model.max_input_tokens
+                                                   or usage.completion > model.max_tokens)):
                 stop.set()
             retry = await asyncio.to_thread(
                 self.ledger.finish, claim, reason=reason, http=reply.status if reply else None,
