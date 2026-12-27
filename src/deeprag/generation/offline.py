@@ -9,6 +9,7 @@ from deeprag.data.contracts import DataError, digest
 from deeprag.retrieval.chunks import Chunk
 
 MOCK_VERSION = "mock-digest-first-two-v1"
+ONLINE_VERSION = "dashscope-chat-b03-v1"
 PACKING = {"version": "whole-ranked-lines-v1", "top_k": SETTINGS.retrieval.top_k,
            "budget": SETTINGS.context.budget,
            "unit": "Unicode code points", "separator": "\n", "overflow": "skip sentence"}
@@ -116,7 +117,7 @@ def _reject_constant(value: str) -> None:
 
 
 def parse(key: str, result: GenerationResult, allowed: tuple[str, ...]) -> Prediction:
-    mode = "mock" if result.version == MOCK_VERSION else "simulation"
+    mode = {MOCK_VERSION: "mock", ONLINE_VERSION: "online"}.get(result.version, "simulation")
 
     def failure(code: str) -> Prediction:
         return Prediction(key, mode, None, None, code)
