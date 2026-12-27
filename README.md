@@ -2,7 +2,7 @@
 
 DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文档累积证据、给出句级引用并在证据不足时拒答的问答系统。以 HotpotQA 为第一套基准，分别考察检索是否找全证据、答案是否正确，以及额外调用是否值得。
 
-**Phase 1A 支持离线检索、确定性 Mock 和官方脚本复算。** A01–A09 已合并。Phase 1B 已完成 Qwen3.8-Flash 离线并发模拟与 B03 单题真实验证，默认仍离线。HotpotQA 固定分片保留全部 7,405 条记录，唯一越界 ERROR 仅在准入时隔离。逐题与共享池检索已覆盖 Smoke 20 和 Development 100，Mock 链路仅验证 Smoke。Final 500 保持封存，Reserve 6,784 未参与。实测结果见[进度记录](docs/PROGRESS.md)。
+**Phase 1A 支持离线检索、确定性 Mock 和官方脚本复算。** A01–A09 已合并。Phase 1B 已用 Qwen3.8-Flash 完成 B03 单题及 B04–B05 双协议真实问答、官方评分和断网复算。真实批次限冻结 Smoke 20 题，每题按两个协议各生成一次，默认仍离线。HotpotQA 固定分片保留全部 7,405 条记录，唯一越界 ERROR 仅在准入时隔离。逐题与共享池检索已覆盖 Smoke 20 和 Development 100，Mock 链路仅验证 Smoke。Final 500 保持封存，Reserve 6,784 未参与。实测结果见[进度记录](docs/PROGRESS.md)。
 
 ## Phase 1B 配置与离线验收
 
@@ -23,7 +23,7 @@ DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文
 
 ### B03 单题验证与回放
 
-数据目录为 `/workspace/deeprag-data`。以下离线命令不读密钥、不联网。首次预检核对冻结 Smoke 首题、Distractor BM25 Top-10 和完整请求上界。正常提交或合并后须保留可追溯到获批基准的 Git 历史，并通过[版本兼容性核验](docs/BUSINESS_LLM.md#b03-单题准入与恢复)。回放只读已封存的排名、预测与账本，重新执行官方评分和独立诊断，不补写产物。
+数据目录为 `/workspace/deeprag-data`。B04 源码摘要已变化，请在独立检出中使用 B03 合并版 `7ddf9b439e0bed7730b892fe83d9899556c19f1a` 及其锁定环境。以下离线命令不读密钥、不联网。首次预检核对冻结 Smoke 首题、Distractor BM25 Top-10 和完整请求上界。正常提交或合并后须保留可追溯到获批基准的 Git 历史，并通过[版本兼容性核验](docs/BUSINESS_LLM.md#b03-单题准入与恢复)。回放只读已封存的排名、预测与账本，重新执行官方评分和独立诊断，不补写产物。
 
 ```bash
 PYTHONPATH=src .venv/bin/python -m deeprag.experiments.online_smoke check
@@ -31,6 +31,25 @@ PYTHONPATH=src .venv/bin/python -m deeprag.experiments.online_smoke replay
 ```
 
 显式 `online` 入口仅限[已批准的单题权限](docs/BUSINESS_LLM.md#b03-单题准入与恢复)，调用前需用 `--confirmed-free-tokens` 声明已核实的可用额度下限，并逐项确认 `--stop-enabled`、`--usage-and-data-authorized`、`--credential-confirmed`。本次首题已完成，复核使用 `replay`。禁止删除账本、重置预算、换题或将单题权限用于 B04。
+
+### B04–B05 双协议 Smoke
+
+在仓库根目录使用锁定环境。预检不联网、不读密钥。它复核两套 A09 检索结果及冻结 Smoke，逐题重建装箱和输入上界。输出的 `plan` 绑定源码、配置和全部 40 题次。
+
+```bash
+PYTHONPATH=src .venv/bin/python -m deeprag.experiments.batch dry-run
+```
+
+仅在[批量准入条件](docs/BUSINESS_LLM.md#b04-双协议准入)全部满足时，使用同一模块的 `online --plan <预检摘要> --confirmed-free-tokens <已核实余额下限> --stop-enabled --usage-and-data-authorized --credential-confirmed`。仅首次启动使用 online。恢复用 `resume` 和相同参数，禁止另起目录或清空账本。未知用量须先核账。
+
+本批次已完成，复核只需使用下方的 `replay`，无需重新生成或写入评分。以下命令均不调用模型。产物位于仓库外 `runs/b04-e1-smoke-paired-v1/`。中断批次按固定分母报告缺失，不计作完成基线。
+
+```bash
+export PYTHONPATH=src
+.venv/bin/python -m deeprag.experiments.batch status
+.venv/bin/python -m deeprag.experiments.batch score
+.venv/bin/python -m deeprag.experiments.batch replay
+```
 
 ## 五项目标与验证路线
 
@@ -185,7 +204,7 @@ SUMS
 | 版本 | 交付目标 | 当前状态 |
 |---|---|---|
 | v0.1 · Phase 1A | 数据、句级映射、BM25、检索评测、官方评分适配与 Mock | [A01–A09](docs/TASKS.md) 离线验收通过并已合并 |
-| v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | B02 已合并，B03 单题工程验证通过，B04 未授权 |
+| v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | B03 已合并，B04–B05 双协议验收状态见[进度](docs/PROGRESS.md) |
 | v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | 规划 |
 | v0.3 · Phase 3–4 | 改写、分解、固定与自适应多跳 | 规划 |
 | v0.4 · Phase 5 | 证据充分性、补检、引用验证和拒答 | 规划 |

@@ -19,6 +19,11 @@ B03_RUN = "b03-smoke-first-distractor-v1"
 B03_SAMPLE = "6ddc898e59240994c28145285507afe1718366c00434751fd1b8d6e13ecc9203"
 B03_REQUEST = "ee284d80238ebd7ce1f7f19e89bb618fb44f11522447a887e2056467370f7dc6"
 B03_PROFILE = "049693560d57d5abad1c8b8dbd3d3829f201369ab95ea9cb40627aa23c200fbb"
+B04_RUN = "b04-e1-smoke-paired-v1"
+B04_PROFILE = "979aa5ec0e2d710957db91a79ce36111881d8df8e196d7feb9127cf0694334c1"
+# Ordered digest of (protocol/sample_id, canonical request SHA-256), never a YAML override.
+B04_SCOPE = "62d468ac25ae51ea92f7a8fd013357e70bcb9256378b9d6440019bcaac6102c3"
+B04_SECONDS = 900
 # Trust anchors, independent of the selected values in YAML.
 TRUST = {
     "llm": ("dashscope", "https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1",
@@ -140,6 +145,14 @@ class TrialApproval:
 
 
 @dataclass(frozen=True)
+class BatchApproval(TrialApproval):
+    def check(self) -> None:
+        super().check()
+        if self.free_tokens < 205600:
+            raise DataError("INSUFFICIENT_TRIAL_BALANCE")
+
+
+@dataclass(frozen=True)
 class Evaluation:
     top_k_values: tuple[int, ...]
 
@@ -197,7 +210,10 @@ class Settings:
             raise DataError("INVALID_RETRIEVAL")
         e, cap = self.experiment, self.budget
         if e.mode == "online":
-            if self.snapshot()["effective_config_sha256"] != B03_PROFILE:
+            if e.protocol == "paired":
+                if self.snapshot()["effective_config_sha256"] != B04_PROFILE:
+                    raise DataError("B04_PROFILE_MISMATCH")
+            elif self.snapshot()["effective_config_sha256"] != B03_PROFILE:
                 raise DataError("B03_PROFILE_MISMATCH")
             return
         if (e.mode not in ("mock", "retrieval_only") or e.protocol not in PROTOCOL
@@ -282,6 +298,13 @@ def b03_config() -> Settings:
     config = replace(SETTINGS, llm=replace(SETTINGS.llm, concurrency=1),
                      experiment=replace(SETTINGS.experiment, mode="online", protocol="distractor"),
                      budget=Budget(2, 5140, 0.0))
+    config.validate()
+    return config
+
+
+def b04_config() -> Settings:
+    config = replace(SETTINGS, experiment=replace(SETTINGS.experiment, mode="online", protocol="paired"),
+                     budget=Budget(80, 205600, 0.0))
     config.validate()
     return config
 

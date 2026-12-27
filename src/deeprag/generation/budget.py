@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import re
 import sqlite3
 import time
@@ -10,13 +11,19 @@ from dataclasses import asdict, dataclass
 from decimal import Decimal
 from pathlib import Path
 from threading import Lock
+from types import MappingProxyType
 from typing import Iterator
 
-from deeprag.config import B03_ROOT, B03_RUN, B03_SAMPLE, LLM, Settings, TrialApproval
+from deeprag.config import (
+    B03_ROOT, B03_RUN, B03_SAMPLE, B04_RUN, B04_SCOPE, B04_SECONDS,
+    BatchApproval, LLM, Settings, TrialApproval,
+)
 from deeprag.data.contracts import DataError, canonical, digest, outside_repo
 
 UNITS = 10_000_000_000
 WINDOW_SECONDS = 60
+BLOCKING = ("AUTH_FAILED", "FORBIDDEN", "REDIRECT_DENIED", "FREE_QUOTA_EXHAUSTED",
+            "RESPONSE_MODEL_MISMATCH", "DISPATCH_STOPPED", "DEADLINE_EXCEEDED")
 
 
 class RateWait(DataError):
@@ -87,13 +94,15 @@ class Claim:
     attempt: int
     request_digest: str
     run_digest: str
+    sample: str
 
 
 class CallLedger:
     """One database per run. Only normalized predictions may be checkpointed."""
 
     def __init__(self, folder: Path, config: Settings, manifest_digest: str,
-                 *, create: bool = False, approval: TrialApproval | None = None) -> None:
+                 *, create: bool = False, approval: TrialApproval | None = None,
+                 requests: dict[str, str] | None = None, started: float | None = None) -> None:
         config.validate()
         if (outside_repo(folder) != folder.absolute() or not folder.is_dir()
                 or not re.fullmatch("[a-f0-9]{64}", manifest_digest)):
@@ -102,10 +111,21 @@ class CallLedger:
         self._session = None
         self.config = config
         self.online = config.experiment.mode == "online"
+        self.batch = self.online and config.experiment.protocol == "paired"
         self.read_only = self.online and approval is None
         self.approval = approval
+        self.requests = MappingProxyType(dict(requests or {}))
+        self.http_intervals: dict[int, tuple[int, int]] = {}
+        if self.batch:
+            if (digest(list(self.requests.items())) != B04_SCOPE or type(started) is not float
+                    or not math.isfinite(started) or started > time.time()):
+                raise DataError("INVALID_BATCH_SCOPE")
+            self.started = started
+            self.deadline = time.monotonic() + started + B04_SECONDS - time.time()
+        elif requests is not None or started is not None:
+            raise DataError("INVALID_TRIAL_MODE")
         if self.online:
-            if folder != B03_ROOT / "runs" / B03_RUN:
+            if folder != B03_ROOT / "runs" / (B04_RUN if self.batch else B03_RUN):
                 raise DataError("INVALID_TRIAL_PATH")
             if create or approval is not None:
                 self.check_trial()
@@ -113,6 +133,9 @@ class CallLedger:
             raise DataError("INVALID_TRIAL_MODE")
         self.path = folder.absolute() / ("online.sqlite" if self.online else "simulation.sqlite")
         stage = "B03-free-trial-v1" if self.online else "B02-simulation-v3"
+        if self.batch:
+            stage = "B04-paired-v1"
+            manifest_digest = digest([manifest_digest, B04_SCOPE, started])
         self.binding = canonical({"run": folder.name, "manifest": manifest_digest,
                                   "stage": stage, **config.snapshot()})
         self.identity = digest([str(self.path), self.binding.decode()])
@@ -125,10 +148,31 @@ class CallLedger:
             pass
 
     def check_trial(self) -> None:
-        if not self.online or type(self.approval) is not TrialApproval:
+        if not self.online or type(self.approval) is not (BatchApproval if self.batch else TrialApproval):
             raise DataError("ONLINE_NOT_AUTHORIZED")
         self.config.validate()
         self.approval.check()
+
+    def remaining(self) -> float:
+        now = time.time()
+        if now < self.started:
+            return 0.
+        return min(self.deadline - time.monotonic(), self.started + B04_SECONDS - now)
+
+    def _batch_gate(self, db: sqlite3.Connection, sample: str, fingerprint: str) -> None:
+        if self.remaining() <= 0:
+            raise DataError("DEADLINE_EXCEEDED")
+        if self.requests.get(sample) != fingerprint:
+            raise DataError("UNAPPROVED_REQUEST")
+        complete = set()
+        for row in db.execute("SELECT sample, state, reason, dispatched FROM calls"):
+            if row["state"] == "pending" or row["reason"] in BLOCKING:
+                raise DataError("DISPATCH_STOPPED")
+            if row["state"] in ("success", "failed") and row["dispatched"]:
+                complete.add(row["sample"])
+        if sample.startswith("Pooled/") and any(
+                digest(s) not in complete for s in self.requests if s.startswith("Distractor/")):
+            raise DataError("PROTOCOL_ORDER")
 
     def _connect(self) -> sqlite3.Connection:
         if self.path.is_symlink() or not self.path.is_file():
@@ -179,6 +223,11 @@ class CallLedger:
                             wait_ns INTEGER, result BLOB, seal TEXT, UNIQUE(sample, attempt))""")
                         if self.online:
                             db.execute("ALTER TABLE calls ADD COLUMN dispatched INTEGER DEFAULT 0")
+                        if self.batch:
+                            db.execute("ALTER TABLE calls ADD COLUMN sent_ns INTEGER")
+                            db.execute("ALTER TABLE calls ADD COLUMN settled_ns INTEGER")
+                            db.execute("ALTER TABLE calls ADD COLUMN http_start_ns INTEGER")
+                            db.execute("ALTER TABLE calls ADD COLUMN http_end_ns INTEGER")
                     if [r[0] for r in db.execute("SELECT binding FROM run")] != [self.binding]:
                         raise DataError("CALL_RUN_MISMATCH")
                     yield db
@@ -239,13 +288,15 @@ class CallLedger:
         nominal_limit = int(Decimal(str(cap.max_cost_cny)) * UNITS)
         if self.online:
             self.check_trial()
-            if sample != B03_SAMPLE or cap.max_cost_cny != 0 or tokens != 2570:
+            if (not self.batch and sample != B03_SAMPLE) or cap.max_cost_cny != 0 or tokens != 2570:
                 raise DataError("INVALID_TRIAL_SCOPE")
             # The platform hard stop protects the zero paid cap. Still cap nominal exposure
             # independently, and keep the entire reservation on uncertain usage.
             nominal_limit = cap.max_requests * amount
         with self._transaction() as db:
             now = time.time()
+            if self.batch:
+                self._batch_gate(db, sample, fingerprint)
             last = db.execute("SELECT * FROM calls WHERE sample=? ORDER BY attempt DESC LIMIT 1",
                               (key,)).fetchone()
             attempt = 1
@@ -286,15 +337,26 @@ class CallLedger:
                 (sample,fingerprint,attempt,started,state,tokens,amount)
                 VALUES (?,?,?,?,'reserved',?,?)""", (key, fingerprint, attempt, now, tokens, amount))
             db.execute("UPDATE run SET attempts=attempts+1")
-            return Claim(row.lastrowid, attempt, fingerprint, self.identity)
+            return Claim(row.lastrowid, attempt, fingerprint, self.identity, sample)
 
-    def begin_dispatch(self) -> None:
+    def begin_dispatch(self, claim: Claim | None = None, payload_sha256: str | None = None) -> None:
         """Consume a reserved send once, even across client recreation or a crash."""
         self.check_trial()
         with self._transaction() as db:
-            sent = db.execute("""UPDATE calls SET dispatched=1
-                WHERE number=(SELECT attempts FROM run WHERE completion IS NULL)
-                AND sample=? AND state='reserved' AND dispatched=0""", (digest(B03_SAMPLE),))
+            if self.batch:
+                if (claim is None or claim.run_digest != self.identity
+                        or payload_sha256 != claim.request_digest):
+                    raise DataError("UNAUTHORIZED_DISPATCH")
+                self._batch_gate(db, claim.sample, claim.request_digest)
+                sent = db.execute("""UPDATE calls SET dispatched=1, sent_ns=?
+                    WHERE number=? AND sample=? AND attempt=? AND fingerprint=?
+                    AND state='reserved' AND dispatched=0 AND (SELECT completion FROM run) IS NULL""",
+                                  (time.time_ns(), claim.number, digest(claim.sample),
+                                   claim.attempt, claim.request_digest))
+            else:
+                sent = db.execute("""UPDATE calls SET dispatched=1
+                    WHERE sample=? AND state='reserved' AND dispatched=0
+                    AND (SELECT completion FROM run) IS NULL""", (digest(B03_SAMPLE),))
             if sent.rowcount != 1:
                 raise DataError("UNAUTHORIZED_DISPATCH")
 
@@ -310,7 +372,8 @@ class CallLedger:
         state = "pending"
         if usage is not None:
             cost = charge(model, usage)
-            if usage.prompt > model.max_input_tokens or usage.completion > model.reserved_output:
+            if (usage.prompt > model.max_input_tokens or usage.completion > model.reserved_output
+                    or self.batch and usage.completion > model.max_tokens):
                 tokens, amount = max(tokens, usage.total), max(amount, cost)
                 reason = "USAGE_OVER_LIMIT"
             else:
@@ -323,15 +386,23 @@ class CallLedger:
         with self._transaction() as db:
             changed = db.execute("""UPDATE calls SET state=?, tokens=?, amount=?, http=?, reason=?,
                 elapsed_ns=?, usage=?, retry_at=?, wait_ns=?, result=?
-                WHERE number=? AND attempt=? AND fingerprint=?
+                WHERE number=? AND attempt=? AND fingerprint=? AND sample=?
                 AND state='reserved'""",
                 (state, tokens, amount, http, reason, elapsed_ns,
                  json.dumps(asdict(usage), sort_keys=True) if usage else None,
                  time.time() + retry_delay if retry_delay is not None else None, wait_ns, result,
-                 claim.number, claim.attempt, claim.request_digest))
+                 claim.number, claim.attempt, claim.request_digest, digest(claim.sample)))
             if changed.rowcount != 1:
                 raise DataError("DUPLICATE_SETTLEMENT")
+            if self.batch:
+                start, end = self.http_intervals.pop(claim.number, (None, None))
+                if reason == "DISPATCH_STOPPED" and start is None:
+                    db.execute("UPDATE calls SET dispatched=0, sent_ns=NULL WHERE number=?", (claim.number,))
+                db.execute("UPDATE calls SET settled_ns=?, http_start_ns=?, http_end_ns=? WHERE number=?",
+                           (time.time_ns(), start, end, claim.number))
             row = db.execute("SELECT * FROM calls WHERE number=?", (claim.number,)).fetchone()
+            if self.batch and not row["dispatched"] and state != "pending" and reason != "DISPATCH_STOPPED":
+                raise DataError("UNAUTHORIZED_DISPATCH")
             db.execute("UPDATE calls SET seal=? WHERE number=?", (self._seal(dict(row)), claim.number))
         if reason == "USAGE_OVER_LIMIT":
             raise DataError(reason)
