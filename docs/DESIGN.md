@@ -230,7 +230,7 @@ export_hotpot(predictions: Sequence[Prediction], manifest: SplitManifest) -> Off
 
 本地保存批内 `index → 池位置 → chunk_id`，按 P2-01 的整数全集规则检查，另验 `relevance_score` 为有限实数。重排缓存按第 7 节再绑定批次边界及服务切分参数。回映后保存重排前后名次、变化和分数，得分仅用于排序。每批请求记用量、耗时和失败，逐题汇总全池成本避免重复记账。失败不以原序冒充重排。
 
-**统一校验**。[flow._validate_ranking](../src/deeprag/experiments/flow.py) 与 [evaluation/retrieval.py](../src/deeprag/evaluation/retrieval.py) 当前均要求 `(-score, chunk_id)`。拟共用按清单版本分派的纯函数，代码和策略白名单选契约，不能让预测自选。旧 E1 保持原判定。新单路和 RRF 也按分降序，同分按块 ID 升序。重排契约 `rerank-order-v1` 从已封存的融合池重建父名次，校验池摘要和完整重排榜的一一置换，按 `(-原始重排分, 父池连续名次, chunk_id)` 排序后截取。拒绝未知契约、伪造父排名、非有限值和跨域记录，不加微扰。逐阶段快照附 `requested_depth, actual_depth, exhaustive, order_version, parent_digest`。父池内全排只表示对该池完整。
+**统一校验**。[flow._validate_ranking](../src/deeprag/experiments/flow.py) 与 [evaluation/retrieval.py](../src/deeprag/evaluation/retrieval.py) 共用按版本分派的[排序校验](../src/deeprag/retrieval/order.py)，代码和策略白名单选契约，不能让预测自选。旧 E1 保持原判定。新单路和 RRF 也按分降序，同分按块 ID 升序。重排契约 `rerank-order-v1` 从已封存的融合池重建父名次，校验池摘要和完整重排榜的一一置换，按 `(-原始重排分, 父池连续名次, chunk_id)` 排序后截取。拒绝未知契约、伪造父排名、非有限值和跨域记录，不加微扰。逐阶段快照附 `requested_depth, actual_depth, exhaustive, order_version, parent_digest`。父池内全排只表示对该池完整。
 
 [Lite 适配器](../src/deeprag/retrieval/lite.py)使用 PyMilvus 2.6.15 和 Milvus Lite 2.4.12。对缺键增量写入，冲突值或错误版本拒绝复用。受损库隔离保留，从已校验的分片向新的空目录逐作用域 `stage`，关闭后重开 `verify`，核对全榜与原生 Top-K。只在全部作用域通过后发布 `active.json`。原始全榜、矩阵排序、Top-10/50 直接检索和错位记录分别保存。不可自动覆盖旧库、补发远程请求或以矩阵替代后端。
 
@@ -251,6 +251,8 @@ export_hotpot(predictions: Sequence[Prediction], manifest: SplitManifest) -> Off
 | [Reranker](https://api-docs.siliconflow.cn/docs/api/rerank-post) · `BAAI/bge-reranker-v2-m3` | POST `https://api.siliconflow.cn/v1/rerank`，model、query、documents、top_n、return_documents=false，不传 Qwen 专属 instruction。`RerankClassicRequest.properties.documents` 的数组分支规定 `minItems=1`，未列 `maxItems`，最大篇数待核。长文可按片取最高分，max_chunks_per_doc 默认 1,024 是单篇片数，overlap_tokens 范围 0–80。检查 results 和 meta.tokens、meta.billed_units |
 
 **项目初始配置**。两服务并发各 4，Embedding 批量 32 与上述数组上限相同，Reranker 批量 16 仅为规划值。整池 50 条的请求须先确认服务支持并获批相应配置，不得自行超过生效批量。批次总 Token、查询与文档合计限制、特殊标记、内部切分阈值、跨批可比性、具体 usage 与计价单位均须在实施前或获批小样本中核实。仅允许绑定的 HTTPS 路径和对应 `EMBEDDING_API_KEY`、`RERANKER_API_KEY`，禁重定向、Pro 回退与跨服务借用。未确认价格上限或文本边界则不发请求。
+
+**第二批特例**。独立配置仅在获批的本批预检、派发和核验中将重排批量改为 50，保留第一批原始身份。按 [BAAI 固定分词器](https://huggingface.co/BAAI/bge-reranker-v2-m3/blob/953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e/tokenizer.json) 无截断地逐对计查询、块正文和 4 个特殊标记，额外预留 5 Token/对，含余量超过 512 则拒发。512 是保守的项目门槛。首个获批 50 对请求全返才继续，同题不拆批。按 `meta.tokens` 单列实耗，预算按它与 `billed_units` 的较大值核减，不重复相加。跨协议共用带排他锁和原子检查点的账本，未知状态冻结，429 降速且遵守冷却，只有确认零用量的可重试响应或确定未发出才允许重试一次。
 
 按[平台使用协议 §§2–3](https://api-docs.siliconflow.cn/docs/legals/terms-of-service)，限合规个人或内部业务，需具备数据使用及外发权利，检查个人信息、敏感及禁传内容，不规避限制或施加不合理负载。[隐私政策 §一、七](https://api-docs.siliconflow.cn/docs/legals/privacy-policy)说明业务数据不用于模型训练，未开启增强诊断时仅短时处理，仍有安全审核和调用行为日志。开启后可能保存原始请求、响应等，最长 30 天。外发前复核条款适用性、自动化用途、增强诊断关闭状态及授权，禁发标签、来源映射、原始 ID、其他集合或未准入内容。公开价格不构成数据或调用授权。
 

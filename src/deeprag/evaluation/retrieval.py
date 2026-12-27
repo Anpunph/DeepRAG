@@ -9,6 +9,7 @@ from deeprag.config import SETTINGS
 from deeprag.data.contracts import DataError, digest
 from deeprag.retrieval.bm25 import tokenize
 from deeprag.retrieval.chunks import Chunk, document_id, windows
+from deeprag.retrieval.order import SCORE, Parent, validate_order
 
 KS = SETTINGS.evaluation.top_k_values
 LEVELS = ("document", "chunk")
@@ -138,7 +139,8 @@ def diagnostics(ref: Reference, catalog: dict[str, Chunk], ids: list[str], text:
     }
 
 
-def score_queries(expected: list[str], labels: dict, scopes: dict, predictions: list[dict]
+def score_queries(expected: list[str], labels: dict, scopes: dict, predictions: list[dict],
+                  *, contract: str = SCORE, parents: dict[str, Parent] | None = None
                   ) -> tuple[dict, list[dict]]:
     if len(set(expected)) != len(expected) or set(labels) != set(expected):
         raise DataError("REFERENCE_MEMBERSHIP")
@@ -162,9 +164,8 @@ def score_queries(expected: list[str], labels: dict, scopes: dict, predictions: 
                 raise DataError("WRONG_SCOPE")
             error = prediction["error"]
             ranking = prediction["ranking"]
-            if (any(not math.isfinite(s) for _, s in ranking)
-                    or ranking != sorted(ranking, key=lambda p: (-p[1], p[0]))):
-                raise DataError("INVALID_ORDER")
+            if not error or ranking:
+                validate_order(ranking, contract, parents.get(key) if parents is not None else None)
             ids = [cid for cid, _ in ranking]
         row = evaluate_one(ref, catalog, ids, error)
         row.update(sample_id=key, signals={})

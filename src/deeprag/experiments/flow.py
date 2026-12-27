@@ -1,6 +1,5 @@
 """Execute and validate one frozen input per transaction. No implicit model mode."""
 
-import math
 from dataclasses import asdict
 from pathlib import Path
 from time import perf_counter_ns
@@ -10,6 +9,7 @@ from deeprag.data.contracts import DataError, digest
 from deeprag.generation.offline import (
     MOCK_VERSION, PACKING, GenerationResult, Packed, QuestionInput, generate, pack, parse,
 )
+from deeprag.retrieval.order import SCORE, Parent, validate_order
 
 from .channel import Channel
 from .ledger import LIMIT, TERMINAL, Ledger
@@ -25,16 +25,18 @@ def _packing(bundle: dict, chunks: dict, row: dict) -> tuple[QuestionInput, Pack
     return question, pack(question, hits, top_k=PACKING["top_k"], budget=PACKING["budget"])
 
 
-def _validate_ranking(bundle: dict, chunks: dict, row: dict) -> None:
+def _validate_ranking(bundle: dict, chunks: dict, row: dict, *, contract: str = SCORE,
+                      parent: Parent | None = None) -> None:
     key, ranking = row["sample_id"], row["ranking"]
     scope = bundle["queries"][key]["scope"]
     if (row["corpus_version"] != scope
             or row["index_version"] != bundle["scopes"][scope]["index_version"]
             or len({cid for cid, _ in ranking}) != len(ranking)
-            or any(cid not in chunks[scope] or not math.isfinite(s) for cid, s in ranking)
-            or ranking != sorted(ranking, key=lambda pair: (-pair[1], pair[0]))
+            or any(cid not in chunks[scope] for cid, _ in ranking)
             or (row["error"] and ranking)):
         raise DataError("INVALID_RANKING")
+    if not row["error"]:
+        validate_order(ranking, contract, parent)
 
 
 def validate_records(ledger: Ledger, bundle: dict, mode: str, source: dict) -> None:
