@@ -6,13 +6,21 @@ DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文
 
 ## Phase 3 固定两跳设计
 
-**P3-01～02 已完成离线验证。** [查询组件](src/deeprag/query/)仅接收显式 HTTPX 假传输。它生成计划、核对桥接来源和下一跳查询，不执行检索或真实问答。Phase 2 共享池 E4 的 100 题中前十找全 96 题，装箱完整 83 题。E4/E5 的真实问答质量仍待验证。
+**P3-01～05 支持离线固定两跳。** [查询规划](src/deeprag/query/)生成计划并核对桥接来源，[多跳运行器](src/deeprag/multihop/)使用受控向量和显式 HTTPX 假传输执行单轮 E4 或两轮 E5。运行器复用 BM25、Dense、RRF、整池重排、原句装箱及官方评分接口。真实分解、检索收益与问答质量均待验证。
 
 在已有锁定环境中运行[合成用例](tests/phase3/test_planning.py)，无需凭据或数据目录。
 
 ```bash
-python -m pytest -q -p no:cacheprovider tests/phase3
+python -m pytest -q -p no:cacheprovider tests/phase3/test_planning.py
 ```
+
+[第二批用例](tests/phase3/test_multihop.py)中的本地集成项需要已校验的两个分词器及官方评分脚本。它只读指定文件，使用临时合成 Milvus Lite 集合，不加载历史索引。请在无凭据的锁定环境执行。
+
+```bash
+python -m pytest -q -p no:cacheprovider tests/phase3/test_multihop.py --data-root /workspace/deeprag-data
+```
+
+[独立配置](configs/multihop.yaml)只开放 mock。见测试中的 `example`、`approve` 和 `test_local_lite_official_and_disconnected_replay`。通过 `Batch.approve` 绑定同批全部输入与模拟预算，调用 `await run(batch, trial, resources, transport)`。中断后以相同参数调用 `resume`。`collect(batch, trials)` 检查全批已封存，按准入顺序返回，缺题时阻断发布。可信端用 `score(bundle, reference, scorer)` 独立评分，用 `Bundle.save` 导出至仓库外，另存校验摘要。`replay(Bundle.load(path, trusted_checksum))` 从封存内容重算，支持未评分和已评分产物。传入 `with_usage=True` 时，`historical_work` 返回原运行用量，`replay_work` 仅统计离线回放新增用量。
 
 调用时用 `Planner(httpx.MockTransport(handler))` 注入模拟回复。把 `await planner.plan(question)` 放入只读 `QueryContext(plan, scope, strategy)`，以 `next_query(1, None, ctx)` 取得首问。Bridge 用 `make_window(ctx, hits)` 装入外部提供的可见块，再调用 `await planner.bind(plan, window)`。第二步用新上下文记录已访问的首问和对应窗口，调用 `next_query(2, binding, ctx2)`。独立步骤无需窗口，binding 传 None。先查 `stop_reason`，有终止原因时不得继续。
 
@@ -239,7 +247,7 @@ SUMS
 | v0.1 · Phase 1A | 数据、句级映射、BM25、检索评测、官方评分适配与 Mock | [A01–A09](docs/TASKS.md) 离线验收通过并已合并 |
 | v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | [PR #7](https://github.com/Anpunph/DeepRAG/pull/7) 已合并，[双协议 Smoke 验收通过](docs/PROGRESS.md) |
 | v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | [第三批诊断与对照](docs/TASKS.md#第三批--诊断与集中对照)必选项已验收并合并 |
-| v0.3 · Phase 3–4 | 改写、分解、固定与自适应多跳 | [Phase 3 第一批](#phase-3-固定两跳设计)离线验收通过，动态检索未启动 |
+| v0.3 · Phase 3–4 | 改写、分解、固定与自适应多跳 | [Phase 3 第二批](#phase-3-固定两跳设计)已实现固定两跳模拟执行，真实配对与自适应路由未启动 |
 | v0.4 · Phase 5 | 证据充分性、补检、引用验证和拒答 | 规划 |
 | v1.0 · Phase 6–7 | API 与工具接入、可靠性、实验及案例交付 | 规划 |
 

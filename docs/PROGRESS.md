@@ -2,9 +2,50 @@
 
 **Phase 1A、Phase 1B、Phase 2 必选项已验收并合并。** [PR #7](https://github.com/Anpunph/DeepRAG/pull/7) 于 2026-12-27 合并到 `main`，当时获批基准为 `9b409278ec5d18415e9d96ce264d96d2d0a77a0a`。以下历史记录按各批交付时点保留。
 
+## Phase 3 第二批离线验收
+
+[PR #13](https://github.com/Anpunph/DeepRAG/pull/13) 已人工合并。本批基于 `ec81072464cce82facebb614544498bc388299dd`，分支 `feat/phase3-multihop-retrieval`。[P3-03～05](TASKS.md#第二批--动态检索与恢复) 通过合成离线验收及回放修复复审，待人工审核合并。P3-06 尚未启动。
+
+### 合成执行与恢复
+
+[运行器](../src/deeprag/multihop/)分别执行单轮 E4 和固定两跳 E5。真实运行了本地受限 BM25、临时 Milvus Lite FLAT、RRF、返回索引回映、装箱和官方评分。模型输出、向量和重排分数用合成输入及 HTTPX 假传输控制，真实调用和支出均为零。未读取真实样本、重建历史索引或复跑旧实验。
+
+| 用例 | 两次实际查询 | 各跳完整重排顺序 | 交付顺序及装箱 |
+|---|---|---|---|
+| Bridge · Distractor | The author of Glass Harbor → Which city is Iris Vale's birthplace? | G A L T → T G L A | G T A L，4 句，168 码点 |
+| Comparison · Pooled | Was Mount Ember the higher mountain in 1990 (height in meters)? → Was Mount Jade the higher mountain in 1990 (height in meters)? | E J M → J E M | E J M，3 句，151 码点 |
+
+G、A、L、T 分别指 Glass Harbor、Archive、Lake、Town，E、J、M 分别指 Mount Ember、Mount Jade、Atlas。两例各执行 4 次通道检索和 6 次后端搜索，各返回 12 个去重前候选位，整池重排分别 8 和 6 对。官方脚本各 12 项与独立诊断一致，关闭测试集合并阻断网络及假传输后，仅用封存输入复算。该验证不能推断真实问答收益。
+
+五个中断点均已覆盖。未派发的预留可继续，派发不明或未知用量冻结，响应已持久化可继续结算，结算后缺检查点从收据恢复，最终结果先于封存落盘时仅补封。并发竞争、429 冷却、重试计量、拒绝改请求、跨臂未知状态、过期续跑、目录迁移、重复启动和不完整批次均有用例。账本适用于离线小批次，整批状态写入成本尚未做大规模验证。
+
+### 持久化前回放复审
+
+在隔离副本中保留原收据、重算外层摘要，修复前能把 Bridge 的 7 次模拟请求及 1,803 Token 清零，也能把两轮改成三轮。修复后分别报 `INVALID_RECEIPT` 和 `CONTROL_DRIFT`。尝试编号跳到 77 报 `CALL_CONFLICT`。派发、结算与逐操作摘要同事务保存，恢复遇到遗失记录时先停发。封存、整批交付、评分和回放均核对内部一致性。原运行消耗与本次回放新增量分列，离线复算不派发、不结算。
+
+修复版专项回归通过 123 项，失败和跳过均为 0。覆盖五个中断点、并发额度、重试、缓存、合法保护终止及重算外层摘要后的矛盾记录。原版两份合成封存只读保留，修复版使用独立副本与新检查点格式，源码及配置校验未放宽。对照两版合成结果，查询决策、排名、装箱、预测、已有用量字段及 24 项官方指标均相同。真实调用为零。
+
+仓库外 `/workspace/deeprag-data/acceptance/p305-review-vA8HWDtY/` 的 `before.log`、`after.log`、`verified.xml`、`verified.log` 和 `summary.json` 记录复现、最终回归和核对结果。按 README 的第二批命令复跑多跳用例。完整专项命令见同目录 `command.txt`。前次验收统计单独保留，不叠加计数。
+
+### 修复前验收证据与后续条件
+
+仓库外目录 `/workspace/deeprag-data/acceptance/p303-q8xWv2jm/`。集中回归 `suite.xml` 通过 293 项。加强单题截止、假传输派发中断及整批交付检查后，`p303_final.xml` 通过 68 项。两轮重叠 66 项，合计 295 项通过、0 失败、0 跳过。单独未选 1 项标记 real 的历史官方脚本综合测试，未计为通过。Milvus Lite 导入时有 pkg_resources 弃用告警。最终两份合成评分封存位于 `verified/test_local_lite_official_and_d0/`，与临时索引、账本分开读取。
+
+下列命令记录修复前两轮的覆盖范围，当前版本另含新增的回放回归用例。外部目录仅需已有两个固定分词器和官方脚本及许可证。
+
+```bash
+python -m pytest -q -p no:cacheprovider --tb=short -m "not real" \
+  --data-root /workspace/deeprag-data tests/phase3 \
+  tests/phase2/test_hybrid.py tests/phase2/test_embedding.py \
+  tests/phase2/test_dense.py::test_matrix_ties_and_missing \
+  tests/phase2/test_dense.py::test_channel_limits tests/test_mock.py tests/test_official.py
+```
+
+历史配置、实现和封存产物保留原版独立只读路径。本批没有验证托管模型版本，禁止将合成空间与历史向量混用。下一步须先确认合并基准、历史编码和打分版本的兼容证据，或单独批准重编码及索引重建。真实数据及派生文本外发、服务、硬预算和正式实验仍待批准。见[第三批容量清单](EVALUATION_PLAN.md#第二批交接的容量清单)。
+
 ## Phase 3 第一批离线验收
 
-负责人已确认 [PR #12](https://github.com/Anpunph/DeepRAG/pull/12) 合并。本批从 `f3443098e0a60b03ecf72a653057d6c2e1fe41ea` 在 `feat/phase3-query-planning` 开发。[P3-01、P3-02](TASKS.md#第一批--计划与约束) 通过离线验收和缺陷专项回归，待人工审核合并。首个未实施任务是 P3-03，须确认新的开发基准和第二批授权。
+负责人已确认 [PR #12](https://github.com/Anpunph/DeepRAG/pull/12) 合并。本批从 `f3443098e0a60b03ecf72a653057d6c2e1fe41ea` 在 `feat/phase3-query-planning` 开发。[P3-01、P3-02](TASKS.md#第一批--计划与约束) 通过离线验收和缺陷专项回归，已随 PR #13 合并。
 
 ### 持久化前专项回归
 
