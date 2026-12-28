@@ -8,7 +8,7 @@ from pathlib import Path
 import httpx
 import yaml
 
-from deeprag.config import CONFIGS, TRUST, _decode, _Strict, load_config
+from deeprag.config import CONFIGS, TRUST, LLM, _decode, _Strict, load_config
 from deeprag.data.contracts import DataError, canonical, digest
 from deeprag.generation import qwen
 from deeprag.generation.budget import usage_of
@@ -169,6 +169,33 @@ class Result:
     error: str | None
 
 
+def prepare(request: PlanRequest | BridgeRequest, profiles: Profiles,
+            model: LLM) -> tuple[bytes, tuple, Profile, dict]:
+    """Pure request construction shared by dispatch and disconnected verification."""
+    if type(request) is PlanRequest:
+        task, prompt, schema = profiles.plan, _PLAN, _PLAN_SCHEMA
+    elif type(request) is BridgeRequest:
+        task, prompt, schema = profiles.bridge, _BRIDGE, _BRIDGE_SCHEMA
+    else:
+        raise DataError("UNSAFE_REQUEST")
+    body = {
+        "model": model.model, "enable_thinking": model.enable_thinking, "stream": False,
+        "max_completion_tokens": task.max_output_tokens,
+        "messages": [{"role": "system", "content": prompt},
+                     {"role": "user", "content": canonical(asdict(request)).decode()}],
+        "response_format": {"type": "json_schema", "json_schema": {
+            "name": task.schema.replace("-", "_"), "strict": True, "schema": schema}},
+    }
+    profile = digest([asdict(task), profiles.rewrite, prompt, schema,
+                      model.model, model.enable_thinking, "mock-utf8-v1"])
+    # Conservative offline estimate: entire serialized envelope plus framing margin.
+    # Provider-specific tokenization and hidden overhead have not been certified.
+    payload = canonical(body)
+    bound = len(payload) + 128
+    identity = task.schema, profile, digest(body), digest(asdict(request)), bound
+    return payload, identity, task, schema
+
+
 class OfflineTasks:
     def __init__(self, mock: httpx.MockTransport, folder: Path = CONFIGS) -> None:
         if type(mock) is not httpx.MockTransport:
@@ -181,28 +208,9 @@ class OfflineTasks:
         self._settings, self.profiles, self._mock = settings, _profiles(folder), mock
 
     async def exchange(self, request: PlanRequest | BridgeRequest) -> Result:
-        if type(request) is PlanRequest:
-            task, prompt, schema = self.profiles.plan, _PLAN, _PLAN_SCHEMA
-        elif type(request) is BridgeRequest:
-            task, prompt, schema = self.profiles.bridge, _BRIDGE, _BRIDGE_SCHEMA
-        else:
-            raise DataError("UNSAFE_REQUEST")
         model = self._settings.llm
-        body = {
-            "model": model.model, "enable_thinking": model.enable_thinking, "stream": False,
-            "max_completion_tokens": task.max_output_tokens,
-            "messages": [{"role": "system", "content": prompt},
-                         {"role": "user", "content": canonical(asdict(request)).decode()}],
-            "response_format": {"type": "json_schema", "json_schema": {
-                "name": task.schema.replace("-", "_"), "strict": True, "schema": schema}},
-        }
-        profile = digest([asdict(task), self.profiles.rewrite, prompt, schema,
-                          model.model, model.enable_thinking, "mock-utf8-v1"])
-        # Conservative offline estimate: entire serialized envelope plus framing margin.
-        # Provider-specific tokenization and hidden overhead have not been certified.
-        payload = canonical(body)
-        bound = len(payload) + 128
-        identity = task.schema, profile, digest(body), digest(asdict(request)), bound
+        payload, identity, task, schema = prepare(request, self.profiles, model)
+        bound = identity[-1]
 
         def fault(reason: str) -> Result:
             return Result(Receipt(*identity, None, reason), None, reason)
