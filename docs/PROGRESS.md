@@ -2,6 +2,41 @@
 
 **Phase 1A、Phase 1B、Phase 2 必选项已验收并合并。** [PR #7](https://github.com/Anpunph/DeepRAG/pull/7) 于 2026-12-27 合并到 `main`，当时获批基准为 `9b409278ec5d18415e9d96ce264d96d2d0a77a0a`。以下历史记录按各批交付时点保留。
 
+## Phase 3 第一批离线验收
+
+负责人已确认 [PR #12](https://github.com/Anpunph/DeepRAG/pull/12) 合并。本批从 `f3443098e0a60b03ecf72a653057d6c2e1fe41ea` 在 `feat/phase3-query-planning` 开发。[P3-01、P3-02](TASKS.md#第一批--计划与约束) 通过离线验收和缺陷专项回归，待人工审核合并。首个未实施任务是 P3-03，须确认新的开发基准和第二批授权。
+
+### 持久化前专项回归
+
+断网复现两处漏检。原问比较人口，第二步改查面积仍被接受。原问寻找导演，施事和受事相反的证据仍被用于填槽。修复后，前者的两版子问均不合法，后者的引用无法支持目标关系，两例均回退到尚未检索的原问。合法的同义改写、独立属性查询和主被动表达见[测试](../tests/phase3/test_planning.py)。
+
+本次 157 项通过、0 失败、0 跳过，包括原查询模块 110 项、新增 45 项和装箱回映 2 项。其余 112 项沿用下方历史证据，不重复计数。无模型调用。仓库外 `/workspace/deeprag-data/acceptance/p301-review-8HTR0EXq/` 保存修复前后探针输出 `before.log`、`after.log` 和回归结果 `focused.xml`、`focused.log`。
+
+```bash
+python -m pytest -q -p no:cacheprovider --tb=short tests/phase3 \
+  tests/test_mock.py::test_masked_collision_round_trip \
+  tests/test_mock.py::test_exact_budget_skips_whole_sentences_and_assigns_ids_after_packing
+```
+
+### 合成执行记录
+
+| 原问 | 步骤 1 | 步骤 2 |
+|---|---|---|
+| Which city is the birthplace of the author of Glass Harbor? | 查询 The author of Glass Harbor。模拟可见句为 “Iris Vale is the author of Glass Harbor.”，由当前窗口 S1 回映至原句 0 | 将 `{bridge}` 替换为 Iris Vale，查询 Which city is Iris Vale's birthplace?，依赖深度 2 |
+| Which mountain was higher in meters in 1990, Mount Ember or Mount Jade? | Was Mount Ember the higher mountain in 1990 (height in meters)? | Was Mount Jade the higher mountain in 1990 (height in meters)? 两问独立，深度 1，首问无证据也可继续 |
+
+### 初次离线验证与限制
+
+- 已在原有锁定环境执行下列命令。新增 110 项通过，历史接口相关回归 114 项通过（配置 49、Qwen 49、Mock 6、B03 9、B04 1），合计 224 通过、0 失败、0 跳过。24 项标记 real 的用例依赖真实数据，未选入。局部测试不重复累加。仓库外证据位于 `/workspace/deeprag-data/acceptance/p301-LvFHJNwU/`，集中结果为 `focused.xml` 和 `focused.log`。
+- 局部测试发现装箱适配的序列类型不匹配，以及同句并列不同作品、转述传闻导致的错误填槽。已修复适配层并收紧关系校验，保留反例。覆盖窗口错配、伪引用、标签扰动、约束遗漏、预算及服务故障，详见[实现边界](DESIGN.md#第一批离线实现)。测试禁网，未读取真实凭据或数据，模型调用 0，费用 0。
+- 未变更历史生成、配置身份、授权及回放策略，旧运行仍需在相应兼容版本只读回放。本批未重做历史实验、动态检索或真实生成。真实分解质量、语义支持和服务端 Schema 兼容性尚未验证。
+
+```bash
+python -m pytest -q -p no:cacheprovider --tb=short -m "not real" \
+  tests/phase3 tests/test_config.py tests/test_mock.py tests/test_qwen.py \
+  tests/test_online_smoke.py tests/test_batch.py
+```
+
 ## Phase 3 设计交接
 
 按负责人确认，以 `main` 的 `1d6f6651675a53a0ccf2dcfffd7e0420ae5e8cb4` 为基准，在 `docs/phase3-multihop-design` 整理[固定两跳方案](DESIGN.md#phase-3-固定两跳)、[对照与指标](EVALUATION_PLAN.md#phase-3-配对设计)和[三批任务](TASKS.md#phase-3-固定多跳与问题分解)。本轮仅设计，未运行测试、实验或模型。开发、外发、付费及 Git 持久化均未授权。
