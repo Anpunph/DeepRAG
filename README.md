@@ -8,19 +8,20 @@ DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文
 
 固定 Smoke 和 Development 的双协议检索。E1 为 BM25，E2 为 BGE-M3 + Milvus Lite FLAT/COSINE。E3 复用两路前 50 名做 RRF，E4 用非 Pro BGE Reranker 对同一完整融合池打分。见[进度](docs/PROGRESS.md)、[设计](docs/DESIGN.md#33-融合重排和回放)及[评测计划](docs/EVALUATION_PLAN.md#phase-2-检索对照)。
 
-在锁定的 Python 3.12 环境和原仓库外目录下，以下命令无需凭据，不启动 Milvus 或调用模型。请分别在对应版本使用。当前分支只读核对第二批缓存和逐题重算。
+在锁定的 Python 3.12 环境和原仓库外目录下，以下命令无需凭据，不启动 Milvus 或调用模型。请分别在对应版本使用。当前分支使用[第三批配置](configs/diagnostics.yaml)，从同版上游原始全榜、封存父池和重排结果离线核对证据流、词项、装箱预算与深度实验。
 
 ```bash
 export PYTHONPATH=src OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-uv run --locked --offline python -m deeprag.experiments.hybrid_score cache
-uv run --locked --offline python -m deeprag.experiments.hybrid_score replay
+uv run --locked --offline python -m deeprag.experiments.diagnostics replay
 ```
 
+- 第三批已发布到仓库外 `/workspace/deeprag-data/runs/p206-diagnostics-v1/`。同一入口的 `score` 只在目标不存在时首次发布，已有结果用 `replay` 逐字节比对。汇总看 `metrics.json`，各组 `paired.jsonl`、`packing.jsonl` 仅供可信离线审核。禁止把诊断标签和预算反推结果传回检索或装箱。
+- 独立核对第二批时在 `f46fc3b6f6ec291a9f93371ef6f2df18a1d5e691` 版本运行 `uv run --locked --offline python -m deeprag.experiments.hybrid_score replay`。只确认缓存时用同一版本的 `hybrid_score cache`。
 - [第二批配置](configs/hybrid.yaml)只作用于本批。仓库外 `/workspace/deeprag-data/runs/p204-smoke-development-v1/` 的 `parents` 保存封存两路输入、贡献及有序父池，`sealed` 保存派发、用量、全池分和位次变化，`evaluation` 保存配对指标和装箱映射。`hybrid_run plan --tokenizer <固定分词器路径>` 与授权在线派发绑定原生产版本。`hybrid_score score` 仅在尚未发布时独立评分，已有结果用 `replay`。禁止重启已封存在线任务。
 - 独立核验第一批须在 `872e5870179c124377487bccaef344e0eaa31758` 检出中使用 `uv run --locked --offline python -m deeprag.experiments.dense_eval replay`。需要核对向量时才使用该版的 `dense_eval cache`。
 - [独立配置](configs/dense.yaml)与 Phase 1 的 BM25、装箱及身份规则并存。仓库外 `/workspace/deeprag-data/runs/p201-smoke-development-v1/` 保存计划、账本、向量、库、封榜及评测，参照 `bm25-v1/`。缺失或版本不符时停止。仅 `cache` 读取并检查已封存的向量分片，`replay` 从同版全榜、调用收据和参考数据复算。
 - 已执行流程为 `deeprag.experiments.vectorize plan --tokenizer <本地固定分词器>`、经单独审批的在线向量化、`deeprag.experiments.dense_eval run` 和 `score`。前两步绑定原始开发版本和账户核验，后两步分别发布新榜和评分，禁止覆盖已封存成果。不得删除账本、重新发起本批或复用原授权。检索进程不注入任何模型密钥。
-- `retrieval_only` 排除生成。新语料、新授权域、向量缺失或模型漂移都需要重新核准。完整开发验证使用 `uv run --locked --offline pytest --data-root=/workspace/deeprag-data -p no:cacheprovider -q`，需有本地 Lite 运行权限。
+- `retrieval_only` 排除生成。新语料、新授权域、向量缺失或模型漂移都需要重新核准。第三批合成专项测试用 `uv run --locked --offline pytest -q -p no:cacheprovider tests/phase2/test_diagnostics.py`。适用回归范围和复用依据见[验收记录](docs/PROGRESS.md#phase-2-第三批--2026-12-27)。
 
 ## Phase 1B 配置与离线验收
 
@@ -223,7 +224,7 @@ SUMS
 |---|---|---|
 | v0.1 · Phase 1A | 数据、句级映射、BM25、检索评测、官方评分适配与 Mock | [A01–A09](docs/TASKS.md) 离线验收通过并已合并 |
 | v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | [PR #7](https://github.com/Anpunph/DeepRAG/pull/7) 已合并，[双协议 Smoke 验收通过](docs/PROGRESS.md) |
-| v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | [第二批融合与重排](docs/TASKS.md#第二批--融合与重排)，后续待授权 |
+| v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | [第三批诊断与对照](docs/TASKS.md#第三批--诊断与集中对照)技术验收通过，待人工审核 |
 | v0.3 · Phase 3–4 | 改写、分解、固定与自适应多跳 | 规划 |
 | v0.4 · Phase 5 | 证据充分性、补检、引用验证和拒答 | 规划 |
 | v1.0 · Phase 6–7 | API 与工具接入、可靠性、实验及案例交付 | 规划 |

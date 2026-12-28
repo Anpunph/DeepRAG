@@ -1,0 +1,13 @@
+version: p206-diagnostics-v1
+mode: offline
+top_k: 10
+budget: 1200
+rrf_k: 60
+depth_scope: Development/Pooled
+depths: [10, 20, 50, 100]
+baseline: 50
+lexical: casefold-alnum-v1
+names: paired-capitalized-v1
+quantiles: [25, 75]
+index_k: [10, 50]
+max_requests: 0
