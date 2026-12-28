@@ -4,6 +4,12 @@ DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文
 
 **Phase 1A 支持离线检索、确定性 Mock 和官方脚本复算。** A01–A09 已合并。Phase 1B 已合并，使用 Qwen3.8-Flash 完成 B03 单题及 B04–B05 双协议真实问答、官方评分和断网复算。真实批次限冻结 Smoke 20 题，每题按两个协议各生成一次，默认仍离线。HotpotQA 固定分片保留全部 7,405 条记录，唯一越界 ERROR 仅在准入时隔离。逐题与共享池检索已覆盖 Smoke 20 和 Development 100，Mock 链路仅验证 Smoke。Final 500 保持封存，Reserve 6,784 未参与。实测结果见[进度记录](docs/PROGRESS.md)。
 
+## Phase 3 固定两跳设计
+
+**设计待审，尚无多跳运行入口。** Phase 2 的 Development 共享池中，E4 候选池已覆盖全部 100 题的必要证据，前十找全 96 题，装箱后仍完整 83 题。下一步比较原问单轮 E4 和固定两跳 E5，检验问题分解与实体桥接能否让必要证据更早出现，以及新增开销是否值得。两组都需建立真实问答基线，现有检索结果不能推断答案准确率。
+
+见[执行与回退](docs/DESIGN.md#phase-3-固定两跳)、[配对与消融](docs/EVALUATION_PLAN.md#phase-3-配对设计)、[容量估算](docs/EVALUATION_PLAN.md#phase-3-容量规划)和[三批任务](docs/TASKS.md#phase-3-固定多跳与问题分解)。首批拟用离线合成输入验证计划和约束。动态路由与上下文治理留待后续阶段。
+
 ## Phase 2 独立检索与复算
 
 固定 Smoke 和 Development 的双协议检索。E1 为 BM25，E2 为 BGE-M3 + Milvus Lite FLAT/COSINE。E3 复用两路前 50 名做 RRF，E4 用非 Pro BGE Reranker 对同一完整融合池打分。见[进度](docs/PROGRESS.md)、[设计](docs/DESIGN.md#33-融合重排和回放)及[评测计划](docs/EVALUATION_PLAN.md#phase-2-检索对照)。
@@ -27,7 +33,7 @@ uv run --locked --offline python -m deeprag.experiments.diagnostics replay
 
 - [models.yaml](configs/models.yaml) 管理服务、推理、速率与价格。[retrieval.yaml](configs/retrieval.yaml) 管理切片、BM25、装箱。[experiment.yaml](configs/experiment.yaml) 管理运行、评测、输出和预算。启动时统一加载，无热更新。改 YAML 不授予调用、数据或 Final 权限。
 - 默认 Smoke、Pooled Context、Mock、零预算。A09 新建时仅 `--mode`、`--protocol` 可覆盖对应 YAML 项，Mock 仍须 `--source` 指向本版封存的检索运行。后续操作按原清单校验。跨代码版本请用对应检出和依赖锁复算。
-- 离线运行无需密钥文件。[.env.example](.env.example) 仅列名称。仅获授权时，业务密钥 `RAG_LLM_API_KEY` 从被忽略的 `.env.local` 或同名环境变量按需读取，本地文件优先。禁止借用 Coding Plan。Embedding 走独立的 Phase 2 入口，Reranker 仅有声明。
+- 离线运行无需密钥文件。[.env.example](.env.example) 仅列名称。仅获授权时，业务密钥 `RAG_LLM_API_KEY` 从被忽略的 `.env.local` 或同名环境变量按需读取，本地文件优先。禁止借用 Coding Plan。Embedding 和 Reranker 各有独立的 Phase 2 入口，历史授权不延续至新实验。
 - 使用下节的锁定环境后，可单独检查公开配置、摘要与合成验收。B02 默认关闭思考，并发上限 10。性能对照仅用同一组合成输入和 100 毫秒固定延迟，输出目录必须是仓库外的新目录。B02 没有线上 CLI。北京地域免费试用须在后续授权前核实用尽即停，禁止 Batch 和自动付费。计费依据、重试和待审批事项见[业务模型核查](docs/BUSINESS_LLM.md)。
 
 ```bash
@@ -224,8 +230,8 @@ SUMS
 |---|---|---|
 | v0.1 · Phase 1A | 数据、句级映射、BM25、检索评测、官方评分适配与 Mock | [A01–A09](docs/TASKS.md) 离线验收通过并已合并 |
 | v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | [PR #7](https://github.com/Anpunph/DeepRAG/pull/7) 已合并，[双协议 Smoke 验收通过](docs/PROGRESS.md) |
-| v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | [第三批诊断与对照](docs/TASKS.md#第三批--诊断与集中对照)技术验收通过，待人工审核 |
-| v0.3 · Phase 3–4 | 改写、分解、固定与自适应多跳 | 规划 |
+| v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | [第三批诊断与对照](docs/TASKS.md#第三批--诊断与集中对照)必选项已验收并合并 |
+| v0.3 · Phase 3–4 | 改写、分解、固定与自适应多跳 | [Phase 3 设计](#phase-3-固定两跳设计)待审，Phase 4 未启动 |
 | v0.4 · Phase 5 | 证据充分性、补检、引用验证和拒答 | 规划 |
 | v1.0 · Phase 6–7 | API 与工具接入、可靠性、实验及案例交付 | 规划 |
 
