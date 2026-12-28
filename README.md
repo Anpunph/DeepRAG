@@ -6,9 +6,17 @@ DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文
 
 ## Phase 3 固定两跳设计
 
-**设计待审，尚无多跳运行入口。** Phase 2 的 Development 共享池中，E4 候选池已覆盖全部 100 题的必要证据，前十找全 96 题，装箱后仍完整 83 题。下一步比较原问单轮 E4 和固定两跳 E5，检验问题分解与实体桥接能否让必要证据更早出现，以及新增开销是否值得。两组都需建立真实问答基线，现有检索结果不能推断答案准确率。
+**P3-01～02 已完成离线验证。** [查询组件](src/deeprag/query/)仅接收显式 HTTPX 假传输。它生成计划、核对桥接来源和下一跳查询，不执行检索或真实问答。Phase 2 共享池 E4 的 100 题中前十找全 96 题，装箱完整 83 题。E4/E5 的真实问答质量仍待验证。
 
-见[执行与回退](docs/DESIGN.md#phase-3-固定两跳)、[配对与消融](docs/EVALUATION_PLAN.md#phase-3-配对设计)、[容量估算](docs/EVALUATION_PLAN.md#phase-3-容量规划)和[三批任务](docs/TASKS.md#phase-3-固定多跳与问题分解)。首批拟用离线合成输入验证计划和约束。动态路由与上下文治理留待后续阶段。
+在已有锁定环境中运行[合成用例](tests/phase3/test_planning.py)，无需凭据或数据目录。
+
+```bash
+python -m pytest -q -p no:cacheprovider tests/phase3
+```
+
+调用时用 `Planner(httpx.MockTransport(handler))` 注入模拟回复。把 `await planner.plan(question)` 放入只读 `QueryContext(plan, scope, strategy)`，以 `next_query(1, None, ctx)` 取得首问。Bridge 用 `make_window(ctx, hits)` 装入外部提供的可见块，再调用 `await planner.bind(plan, window)`。第二步用新上下文记录已访问的首问和对应窗口，调用 `next_query(2, binding, ctx2)`。独立步骤无需窗口，binding 传 None。先查 `stop_reason`，有终止原因时不得继续。
+
+见[执行与回退](docs/DESIGN.md#phase-3-固定两跳)、[配对与消融](docs/EVALUATION_PLAN.md#phase-3-配对设计)、[容量估算](docs/EVALUATION_PLAN.md#phase-3-容量规划)和[三批任务](docs/TASKS.md#phase-3-固定多跳与问题分解)。
 
 ## Phase 2 独立检索与复算
 
@@ -231,7 +239,7 @@ SUMS
 | v0.1 · Phase 1A | 数据、句级映射、BM25、检索评测、官方评分适配与 Mock | [A01–A09](docs/TASKS.md) 离线验收通过并已合并 |
 | v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | [PR #7](https://github.com/Anpunph/DeepRAG/pull/7) 已合并，[双协议 Smoke 验收通过](docs/PROGRESS.md) |
 | v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | [第三批诊断与对照](docs/TASKS.md#第三批--诊断与集中对照)必选项已验收并合并 |
-| v0.3 · Phase 3–4 | 改写、分解、固定与自适应多跳 | [Phase 3 设计](#phase-3-固定两跳设计)待审，Phase 4 未启动 |
+| v0.3 · Phase 3–4 | 改写、分解、固定与自适应多跳 | [Phase 3 第一批](#phase-3-固定两跳设计)离线验收通过，动态检索未启动 |
 | v0.4 · Phase 5 | 证据充分性、补检、引用验证和拒答 | 规划 |
 | v1.0 · Phase 6–7 | API 与工具接入、可靠性、实验及案例交付 | 规划 |
 
