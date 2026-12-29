@@ -99,7 +99,7 @@ class Fake:
                                   "meta": {"tokens": {"input_tokens": 5 * len(results)}}})
         task = data["response_format"]["json_schema"]["name"]
         user = json.loads(data["messages"][1]["content"])
-        if task == "plan_v1":
+        if task == "plan_v2":
             assert set(user) == {"question"}
             return envelope(self.plan)
         if task == "bridge_v1":
@@ -199,9 +199,9 @@ def test_fixed_or_protective(kind, stop):
     pair = example(kind)
     data = case(kind)
     if stop == "DUPLICATE_QUERY":
-        data["steps"][1]["rewrite"] = SIMPLE
+        data["second"].update(raw=SIMPLE, rewrite=SIMPLE)
     elif stop:
-        data["steps"][1]["depends_on"] = [2]
+        data["second"]["depends_on"] = [2]
     fake = Fake(kind, data)
     result = replay(execute(approve(pair), pair, fake))
     assert result["traces"][0]["query"] == QUESTIONS[kind]
@@ -562,6 +562,17 @@ def test_local_lite_official_and_disconnected_replay(real_root, tmp_path, monkey
         changed["original"]["returncode"] = 1
         with pytest.raises(DataError, match="SCORE_DRIFT"):
             replay(Bundle.seal(changed))
+
+
+def test_hop_leaders_share_tight_budget():
+    from deeprag.generation.offline import QuestionInput, pack
+
+    hits = windows("A", ("first", "x" * 30)) + windows("B", ("second",))
+    item = QuestionInput("sample", "Which?")
+    packed = pack(item, hits, leaders=tuple(c.chunk_id for c in hits), budget=55)
+    assert [r["title"] for r in packed.mapping.values()] == ["A", "B"]
+    assert packed.stats["used"] <= 55
+    assert packed.stats["skipped"][0]["sent_id"] == 1
 
 
 def test_sentence_dedup_and_repacked_budget():

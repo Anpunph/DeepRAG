@@ -7,7 +7,8 @@ import yaml
 
 from deeprag.config import CONFIGS, SETTINGS, HybridPlan, _decode, _Strict, hybrid_plan, load_config
 from deeprag.data.contracts import DataError, digest
-from deeprag.generation.offline import PACKING, QuestionInput
+from deeprag.generation.offline import QuestionInput
+from deeprag.query.bridge import printable_evidence
 from deeprag.query.tasks import PlanRequest, _profiles
 from deeprag.retrieval import embedding, rerank
 from deeprag.retrieval.chunks import Chunk, valid_id
@@ -42,8 +43,12 @@ class Profile:
     rerank_revision: str
     answer_schema: str
 
+    @property
+    def e5_raw(self) -> int:
+        return self.e5_natural
+
     def strategy(self, arm: str) -> HybridPlan:
-        if arm not in ARMS:
+        if arm not in ARMS and not (arm == "e5_raw" and self.version.startswith("p306-")):
             raise DataError("INVALID_ARM")
         depth = getattr(self, arm)
         return replace(hybrid_plan(), mode=self.mode, bm25_depth=depth, dense_depth=depth,
@@ -66,7 +71,7 @@ def profile(folder: Path = CONFIGS) -> Profile:
         raise DataError("INVALID_CONFIG") from None
     if (p.version != "p303-mock-v1" or (p.mode, p.paid_cny, p.online_requests) != ("mock", 0, 0)
             or tuple(getattr(p, a) for a in ARMS) != (50, 50, 50, 25)
-            or (p.rrf_k, p.top_k, p.packing, p.budget) != (60, 10, PACKING["version"], 1200)
+            or (p.rrf_k, p.top_k, p.packing, p.budget) != (60, 10, "hop-greedy-v2", 1200)
             or (p.query_tokens, p.pair_tokens) != (128, 512)
             or (p.embedding_revision, p.rerank_revision, p.answer_schema) != (
                 "synthetic-unit-v1", "synthetic-pairs-v1", "answer-citations-v1")
@@ -118,7 +123,7 @@ def scope_for(split: str, protocol: str, sample: str, chunks: tuple[Chunk, ...])
         for n, text in zip(c.sentence_ids, c.sentences, strict=True):
             if sentences.setdefault((c.document_id, n), text) != text:
                 raise DataError("CONFLICTING_SENTENCE")
-        if any(not s.isprintable() or re.search(r"\[S\d+\]", s)
+        if any(not printable_evidence(s) or re.search(r"\[S\d+\]", s)
                for s in (c.document_title, *c.sentences)):
             raise DataError("UNSAFE_CHUNK")
     return Scope(split, protocol, sample if protocol == "Distractor" else "shared",
@@ -145,7 +150,8 @@ class Trial:
     def validate(self, index: DenseIndex, p: Profile) -> None:
         if (type(self.item) is not QuestionInput or type(self.scope) is not Scope
                 or self.meter not in ("synthetic", "pinned")
-                or self.backend not in ("exact", "lite") or self.arm not in ARMS):
+                or self.backend not in ("exact", "lite") or (self.arm not in ARMS and not (
+                    self.arm == "e5_raw" and p.version.startswith("p306-")))):
             raise DataError("INVALID_TRIAL")
         PlanRequest(self.item.question)
         if (scope_for(self.scope.split, self.scope.protocol, self.item.sample_id, index.chunks)

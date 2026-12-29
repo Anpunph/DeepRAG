@@ -1,4 +1,4 @@
-"""Phase 3 synthetic-only execution and independent replay."""
+"""Phase 3 offline runner. Paired experiments use the separate experiment entry point."""
 from .ledger import Batch, Budget, Cap
 from .merge import Ranking, merge, validate_merge
 from .profile import Scope, Trial, profile, scope_for

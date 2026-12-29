@@ -13,8 +13,9 @@ from .contracts import BindingResult, Plan, QueryContext, Receipt, Source, Windo
 from .tasks import BridgeRequest
 
 
-def _relation(plan: Plan) -> str:
-    return next(a.text for a in plan.assigned(plan.steps[0]) if a.type == "relation")
+def printable_evidence(value: str) -> bool:
+    """Allow the frozen corpus's NBSP and left-to-right mark without editing evidence."""
+    return value.replace("\u00a0", " ").replace("\u200e", " ").isprintable()
 
 
 def pack_window(context: QueryContext, query: str, hits: Sequence[Chunk]) -> Window:
@@ -34,12 +35,12 @@ def pack_window(context: QueryContext, query: str, hits: Sequence[Chunk]) -> Win
             raise DataError("DUPLICATE_CHUNK")
         seen.add(chunk.chunk_id)
         title = chunk.document_title
-        if (not title.isprintable() or re.search(r"\[S\d+\]", title)
+        if (not printable_evidence(title) or re.search(r"\[S\d+\]", title)
                 or titles.setdefault(chunk.document_id, title) != title):
             raise DataError("INVALID_TITLE")
         for i, text in zip(chunk.sentence_ids, chunk.sentences, strict=True):
             key = chunk.document_id, i
-            if (sentences.setdefault(key, text) != text or not text.isprintable()
+            if (sentences.setdefault(key, text) != text or not printable_evidence(text)
                     or re.search(r"\[S\d+\]", text)):
                 raise DataError("INVALID_SENTENCE")
     packed = pack(QuestionInput(plan.identity, query), chunks)
@@ -60,7 +61,7 @@ def bridge_request(plan: Plan, window: Window) -> BridgeRequest:
     for i, source in enumerate(window.sources, 1):
         key = source.document_id, source.sent_id
         if (source.ref != f"S{i}" or key in seen or not source.text.strip()
-                or not source.title.isprintable() or not source.text.isprintable()):
+                or not printable_evidence(source.title) or not printable_evidence(source.text)):
             raise DataError("WRONG_WINDOW")
         seen.add(key)
         parent = source.document_id, source.title
@@ -74,50 +75,52 @@ def bridge_request(plan: Plan, window: Window) -> BridgeRequest:
         raise DataError("WRONG_WINDOW")
     # Include the namespace outside the original 1,200-codepoint evidence rendering.
     prefix = "B" + digest(["bridge-refs", window.identity])[:16] + "."
-    return BridgeRequest(window.query, _relation(plan), window.context, prefix)
+    return BridgeRequest(window.query, plan.relation, window.context, prefix)
 
 
-def _supports(source: Source, entity: str, known: str, relation: str, role: str) -> bool:
-    """Require a local affirmative lexical link. Co-occurrence alone is insufficient."""
-    title, text = source.title, source.text
-    if not (contains(text, entity) or contains(title, entity)):
+def _supports(source: Source, entity: str, known: str, relation: str, role: str | None) -> bool:
+    """The model judges meaning. Require visible arguments and reject explicit contradictions."""
+    title, text = normalize(source.title), normalize(source.text)
+    name, subject = normalize(entity), normalize(known)
+    if (name == subject or not safe(source.text) or not safe(source.title)
+            or not (contains(source.text, entity) or source.title == entity)
+            or re.search(r"\b(not|never|no|possibly|rumou?r|reportedly|denied)\b|n['’]t\b", text)):
         return False
-    sentence = normalize(text)
-    if (not safe(text) or not safe(title)
-            or re.search(r"\b(not|never|no|alleged|possibly|rumou?rs?|rumou?red|denied|"
-                         r"neither|disputed|may|might|reportedly|claimed)\b|n['’]t\b", sentence)):
+    before, _, after = text.partition(name)
+    if before.endswith((" and ", " or ")) or after.startswith((" and ", " or ")):
         return False
-    # Exact relation and object must participate in the same local assertion.
-    # Decline coordination, name ambiguity and unsupported paraphrases.
-    subject = normalize(known)
-    name, target = re.escape(normalize(entity)), re.escape(subject)
-    if name == target:
+    if not contains(text, subject):
+        if title != subject or not re.match(r"^(he|she|it|his|her|its|their|they)\b", text):
+            return False
+        if re.search(r"\b(?:and|or) (?:he|she|they)\b", text):
+            return False
+    observed = bridge_role(text, known, relation)
+    if role and observed and observed != role:
+        return False
+    if bridge_role(text, entity, relation) == "nominal":
         return False
     if forms := verb_forms(relation):
-        _, past, participle = forms
-        if role not in ("agent", "patient") or any(contains(normalize(entity), w) for w in forms):
+        if not role:
             return False
-        agent, patient = (name, target) if role == "agent" else (target, name)
-        active = rf"{agent} {past} {patient}"
-        passive = rf"{patient} (?:is|was) {participle} by {agent}"
-        return bool(re.fullmatch(rf"(?:{active}|{passive})[.!]?", sentence))
-
-    # A nominal role requires a possessive, of-phrase or an explicit title context.
-    noun = normalize(relation)
-    if role != "nominal":
+        if any(contains(text, form) for form in forms):
+            return observed == role
+    # Reject an explicit assignment to a different person, not incidental mentions.
+    label = normalize(relation).removesuffix(" of")
+    if observed == "nominal":
+        if title == name:
+            return True
+        sides = re.split(r"\b(?:is|was|became)\b", text, maxsplit=1)
+        if len(sides) == 2:
+            argument = sides[1] if contains(sides[0], label) else sides[0]
+            return argument.split(",")[0].split("(")[0].strip(" .!?") == name
+        return "," in text
+    if contains(text, label) and contains(text, subject):
         return False
-    copula = r"(?:is|was|became)"
-    role_target = rf"(?:{noun} of {target}|{target}['’]s {noun})"
-    patterns = [
-        rf"{name}(?:,| {copula})? (?:the |an? )?{role_target}",
-        rf"(?:the )?{role_target}(?: {copula}|:|,)? {name}",
-    ]
-    if normalize(title) == normalize(entity):
-        patterns.append(rf"(?:(?:he|she|it) {copula} )?(?:the |an? )?{role_target}")
-    if normalize(title) == subject:
-        patterns.extend([rf"(?:its |the )?{noun}(?: {copula}|:)? {name}",
-                         rf"{name} {copula} (?:its|the) {noun}"])
-    return any(re.fullmatch(pattern + r"[.!]?", sentence) for pattern in patterns)
+    # A model-supported paraphrase can use a different predicate or an inverse relation.
+    if contains(text, label) or re.search(r"\b(is|was|are|were|has|had|of|by)\b|['’]s\b", text):
+        return True
+    predicate, _, tail = after.partition(subject)
+    return not before and len(predicate.split()) == 1 and not tail.strip(" .!?")
 
 
 def resolve(plan: Plan, window: Window, receipt: Receipt, data: dict) -> BindingResult:
@@ -131,13 +134,11 @@ def resolve(plan: Plan, window: Window, receipt: Receipt, data: dict) -> Binding
         return reject("INCONSISTENT_STATUS")
     if not candidates:
         return reject("MISSING")
-    subjects = tuple(a.text for a in plan.assigned(plan.steps[0]) if a.type == "entity")
-    if len(subjects) != 1:
-        return reject("UNRESOLVED_ROLE")
-    known, = subjects
+    known, = plan.subjects
     role = bridge_role(plan.question, known, request.relation)
-    if role is None or bridge_role(window.query, known, request.relation) != role:
-        return reject("UNRESOLVED_ROLE")
+    query_role = bridge_role(window.query, known, request.relation)
+    if role and query_role and query_role != role:
+        return reject("REVERSED_ROLE")
     by_ref = {request.prefix + s.ref: s for s in window.sources}
     linked = {}
     for item in candidates:
@@ -154,20 +155,21 @@ def resolve(plan: Plan, window: Window, receipt: Receipt, data: dict) -> Binding
                 return reject("UNKNOWN_REF")
             if not _supports(source, entity, known, request.relation, role):
                 return reject("UNSUPPORTED_ENTITY")
-            linked.setdefault((source.document_id, entity), set()).add(source)
+            linked.setdefault(entity, set()).add(source)
     if status == "ambiguous" or len(linked) != 1:
         return reject("AMBIGUOUS", "ambiguous")
-    (document, entity), = linked
-    # Fail closed even if the model omitted a competing same-name mention or fact.
-    predicates = verb_forms(request.relation) or (normalize(request.relation),)
+    entity, = linked
+    sources = tuple(s for s in window.sources if s in linked[entity])
     for source in window.sources:
-        text = normalize(source.title + " " + source.text)
-        if source.document_id != document and contains(text, normalize(entity)):
-            return reject("HOMONYM", "ambiguous")
-        if (any(contains(normalize(source.text), word) for word in predicates)
-                and contains(text, normalize(known))
-                and not _supports(source, entity, known, request.relation, role)):
+        if source in sources:
+            continue
+        text = normalize(source.text)
+        observed = bridge_role(text, known, request.relation)
+        if not observed:
+            continue
+        same = contains(text, normalize(entity)) or source.title == entity
+        if (same and role and observed != role) or (
+                not same and observed == role and re.search(r"\b(is|was)\b", text)):
             return reject("CONFLICT", "ambiguous")
-    sources = tuple(s for s in window.sources if s in linked[document, entity])
     return BindingResult(window.identity, "found", "SUPPORTED_SPAN", receipt, entity,
                          request.relation, sources)

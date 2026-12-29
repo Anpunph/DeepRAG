@@ -8,7 +8,7 @@ e4_equal: 50
 e5_equal: 25
 rrf_k: 60
 top_k: 10
-packing: whole-ranked-lines-v1
+packing: hop-greedy-v2
 budget: 1200
 query_tokens: 128
 pair_tokens: 512

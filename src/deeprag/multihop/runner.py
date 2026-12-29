@@ -63,7 +63,13 @@ def original(trial: Trial) -> QueryDecision:
 
 def delivery(trial: Trial, traces: list[HopTrace]) -> tuple[dict, offline.Packed]:
     ranking = merge(traces)
-    packed = offline.pack(trial.item, ranking.top())
+    leaders = tuple(t.reranked[0][0] for t in traces if t.reranked)
+
+    def fits(request: offline.GenerationRequest) -> bool:
+        return qwen.input_bound(qwen.build_request(request, SETTINGS)) <= SETTINGS.llm.max_input_tokens
+
+    packed = offline.pack(trial.item, ranking.top(), fits=fits,
+                          leaders=leaders if len(set(leaders)) > 1 else ())
     return dict(order=ranking.order, cumulative=ranking.cumulative,
                 origins=ranking.origins, parents=ranking.parents), packed
 
@@ -111,7 +117,7 @@ async def run_two_hops(plan: Plan | None, ctx: Execution) -> dict:
                 window = make_window(context, trace.top())
                 dependency = digest([previous, window.identity])
                 journal.begin("bridge", dependency)
-                binding = await Planner(gateway.mock("bridge", dependency)).bind(plan, window)
+                binding = await gateway.bind(plan, window, dependency)
                 if gateway.failure:
                     raise DataError(gateway.failure)
                 journal.node("bridge", dependency, asdict(binding))
@@ -125,7 +131,7 @@ async def run_two_hops(plan: Plan | None, ctx: Execution) -> dict:
     journal.node("pack", digest(ranking), asdict(packed))
     payload = None
     response = None
-    if packed.mapping:
+    if packed.mapping and trial.arm != "e5_raw":
         payload = qwen.build_request(packed.request, SETTINGS)
         journal.begin("answer", digest([asdict(packed), payload]))
         response = await gateway.chat("answer", digest([parent, asdict(packed)]), canonical(payload))
@@ -204,6 +210,8 @@ def _publish(journal: Journal, bundle: Bundle) -> None:
 
 async def run(batch: Batch, trial: Trial, resources: Resources, transport: httpx.MockTransport,
               *, interrupt: Callable[[str], None] = lambda _: None) -> Bundle:
+    if batch.experiment is not None:
+        raise DataError("MOCK_REQUIRED")
     journal = Journal(batch, trial)
     gateway = Gateway(journal, transport, interrupt)
     root = digest([batch.binding, asdict(trial)])
