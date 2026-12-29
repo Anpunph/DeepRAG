@@ -1,4 +1,4 @@
-"""Small offline cohort journal. Never issues a live CallLedger claim."""
+"""Fixed cohort journal. Never issues a live CallLedger claim."""
 import json
 import re
 import sqlite3
@@ -13,7 +13,7 @@ from deeprag.data.contracts import DataError, canonical, digest, outside_repo
 from deeprag.experiments.ledger import exclusive
 from deeprag.generation.budget import BLOCKING
 
-from .profile import ARMS, PATHS, SERVICES, Trial, configuration, profile
+from .profile import ARMS, PATHS, SERVICES, Profile, Trial, configuration, profile
 
 # Run identity lives here, independently of any export destination.
 REGISTRY = B03_ROOT / "runs" / "p303-mock-v1"
@@ -36,7 +36,7 @@ class Cap:
 
 def quota(arm: str, service: str) -> Cap:
     # Both equal-budget arms receive identical limits. Stage gates still forbid borrowing.
-    pairs = 200 if arm == "e5_natural" else 100
+    pairs = 200 if arm in ("e5_natural", "e5_raw") else 100
     return {"llm": Cap(6, 23612, 0, 248404000),
             "embedding": Cap(4, 596, 0, 0),
             "reranker": Cap(4, 512 * pairs, pairs, 0),
@@ -68,10 +68,12 @@ def _check_limits(budget: Budget, calls: list[dict], new: dict) -> None:
     rows = [*calls, new]
     arm, service, key = new["arm"], new["service"], new["trial"]
     local = [r for r in rows if r["trial"] == key]
+    arm_group = "e5_natural" if arm == "e5_raw" else arm
+    shared = {"e5_natural", "e5_raw"} if arm_group == "e5_natural" else {arm}
     groups = [
         (budget.total, rows),
         (budget.services[service], [r for r in rows if r["service"] == service]),
-        (budget.arms[arm], [r for r in rows if r["arm"] == arm]),
+        (budget.arms[arm_group], [r for r in rows if r["arm"] in shared]),
         (quota(arm, "all"), local),
         (quota(arm, service), [r for r in local if r["service"] == service]),
     ]
@@ -146,18 +148,20 @@ class Batch:
     budget: Budget
     deadline: float
     members: tuple[tuple[str, str], ...]
+    experiment: Profile | None = None
 
     @property
     def root(self) -> Path:
         return REGISTRY / self.run_id
 
     @classmethod
-    def approve(cls, run_id: str, entries: list, budget: Budget) -> "Batch":
-        """The trusted builder binds all visible projections before any mock dispatch."""
+    def approve(cls, run_id: str, entries: list, budget: Budget, *,
+                experiment: Profile | None = None, cohort: str = "") -> "Batch":
+        """The trusted builder binds all visible projections before dispatch."""
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_id) or not entries:
             raise DataError("INVALID_RUN")
         budget.validate()
-        p = profile()
+        p = experiment or profile()
         members, scopes, questions = {}, {}, {}
         for trial, index in entries:
             trial.validate(index, p)
@@ -176,6 +180,8 @@ class Batch:
         folder.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         manifest = dict(run=run_id, root=str(folder), members=members, order=list(members),
                         config=configuration(), budget=asdict(budget))
+        if experiment:
+            manifest.update(experiment=asdict(experiment), cohort=cohort)
         path = folder / "batch.sqlite"
         allocation = folder.parent / (run_id + ".binding")
         with exclusive(folder.parent):
@@ -214,7 +220,7 @@ class Batch:
         if (allocation.is_symlink() or not allocation.is_file()
                 or allocation.read_bytes() != binding.encode()):
             raise DataError("BATCH_DRIFT")
-        return cls(run_id, binding, budget, deadline, tuple(members.items()))
+        return cls(run_id, binding, budget, deadline, tuple(members.items()), experiment)
 
     @contextmanager
     def transaction(self, trial: Trial, *, check_config: bool = False) -> Iterator[dict]:
@@ -231,6 +237,7 @@ class Batch:
                 (manifest, deadline, raw, checksum), = db.execute("SELECT * FROM batch")
                 registered = json.loads(manifest)
                 if (digest([registered, deadline]) != self.binding or self.deadline != deadline
+                        or registered.get("experiment") != (asdict(self.experiment) if self.experiment else None)
                         or registered["budget"] != asdict(self.budget)
                         or registered["root"] != str(self.root)
                         or registered["order"] != [k for k, _ in self.members]
@@ -264,7 +271,7 @@ class Journal:
     def __init__(self, batch: Batch, trial: Trial) -> None:
         self.batch, self.trial = batch, trial
         self.key = trial.key
-        self.profile = profile()
+        self.profile = batch.experiment or profile()
         self.lock = batch.root / digest(self.key)
         self.deadline = batch.deadline
 

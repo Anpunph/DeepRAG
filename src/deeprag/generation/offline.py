@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import asdict, dataclass
-from typing import Protocol
+from typing import Callable, Protocol
 
 from deeprag.config import SETTINGS
 from deeprag.data.contracts import DataError, digest
@@ -59,14 +59,19 @@ class Packed:
 
 
 def pack(item: QuestionInput, hits: list[Chunk], *,
-         top_k: int = SETTINGS.retrieval.top_k, budget: int = SETTINGS.context.budget) -> Packed:
+         top_k: int = SETTINGS.retrieval.top_k, budget: int = SETTINGS.context.budget,
+         leaders: tuple[str, ...] = (),
+         fits: Callable[[GenerationRequest], bool] | None = None) -> Packed:
     """Charge the exact rendered passage string, including markers and separators."""
     if type(top_k) is not int or top_k < 1 or type(budget) is not int or budget < 0:
         raise DataError("INVALID_PACKING")
     mapping, skipped, seen = {}, [], set()
     context = ""
     selected = []
-    for chunk in hits[:top_k]:
+    ranked = hits[:top_k]
+    # Give each hop leader one line before greedily filling in fused rank order.
+    first = [chunk for chunk in ranked if chunk.chunk_id in leaders]
+    for pos, chunk in enumerate([*first, *ranked]):
         heading = f"[{chunk.document_title}]\n"
         for i, text in zip(chunk.sentence_ids, chunk.sentences, strict=True):
             identity = chunk.document_id, i
@@ -80,11 +85,16 @@ def pack(item: QuestionInput, hits: list[Chunk], *,
             if not text.strip() or len(context) + len(line) > budget:
                 skipped.append({**ref, "reason": "BUDGET" if text.strip() else "EMPTY"})
                 continue
-            if heading:
+            if fits and not fits(GenerationRequest(item.question, context + line, (*mapping, token))):
+                skipped.append({**ref, "reason": "BUDGET"})
+                continue
+            if chunk.chunk_id not in selected:
                 selected.append(chunk.chunk_id)
             context += line
             heading = ""
             mapping[token] = ref
+            if pos < len(first):
+                break
     request = GenerationRequest(item.question, context, tuple(mapping))
     return Packed(request, mapping, {
         "budget": budget, "used": len(context), "context_digest": digest(context),

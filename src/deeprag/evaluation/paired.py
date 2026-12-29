@@ -101,8 +101,13 @@ def _metrics(row: dict) -> dict:
 def bootstrap(pairs: list[dict]) -> dict:
     """Same question indices for every paired delta. Only fixed-denominator means here."""
     a, b = ([_metrics(r[k]) for r in pairs] for k in ("bm25", "dense"))
+    return paired_means(a, b)
+
+
+def paired_means(a: list[dict], b: list[dict]) -> dict:
+    """Paired bootstrap for aligned, fixed-denominator metric rows."""
     delta = np.array([[y[k] - x[k] for k in x] for x, y in zip(a, b, strict=True)])
-    n = len(pairs)
+    n = len(a)
     draws = np.random.default_rng(42).integers(n, size=(10000, n))
     summary = {}
     for i, name in enumerate(a[0]):

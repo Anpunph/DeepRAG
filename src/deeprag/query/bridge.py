@@ -13,8 +13,9 @@ from .contracts import BindingResult, Plan, QueryContext, Receipt, Source, Windo
 from .tasks import BridgeRequest
 
 
-def _relation(plan: Plan) -> str:
-    return next(a.text for a in plan.assigned(plan.steps[0]) if a.type == "relation")
+def printable_evidence(value: str) -> bool:
+    """Allow the frozen corpus's NBSP and left-to-right mark without editing evidence."""
+    return value.replace("\u00a0", " ").replace("\u200e", " ").isprintable()
 
 
 def pack_window(context: QueryContext, query: str, hits: Sequence[Chunk]) -> Window:
@@ -34,12 +35,12 @@ def pack_window(context: QueryContext, query: str, hits: Sequence[Chunk]) -> Win
             raise DataError("DUPLICATE_CHUNK")
         seen.add(chunk.chunk_id)
         title = chunk.document_title
-        if (not title.isprintable() or re.search(r"\[S\d+\]", title)
+        if (not printable_evidence(title) or re.search(r"\[S\d+\]", title)
                 or titles.setdefault(chunk.document_id, title) != title):
             raise DataError("INVALID_TITLE")
         for i, text in zip(chunk.sentence_ids, chunk.sentences, strict=True):
             key = chunk.document_id, i
-            if (sentences.setdefault(key, text) != text or not text.isprintable()
+            if (sentences.setdefault(key, text) != text or not printable_evidence(text)
                     or re.search(r"\[S\d+\]", text)):
                 raise DataError("INVALID_SENTENCE")
     packed = pack(QuestionInput(plan.identity, query), chunks)
@@ -60,7 +61,7 @@ def bridge_request(plan: Plan, window: Window) -> BridgeRequest:
     for i, source in enumerate(window.sources, 1):
         key = source.document_id, source.sent_id
         if (source.ref != f"S{i}" or key in seen or not source.text.strip()
-                or not source.title.isprintable() or not source.text.isprintable()):
+                or not printable_evidence(source.title) or not printable_evidence(source.text)):
             raise DataError("WRONG_WINDOW")
         seen.add(key)
         parent = source.document_id, source.title
@@ -74,7 +75,7 @@ def bridge_request(plan: Plan, window: Window) -> BridgeRequest:
         raise DataError("WRONG_WINDOW")
     # Include the namespace outside the original 1,200-codepoint evidence rendering.
     prefix = "B" + digest(["bridge-refs", window.identity])[:16] + "."
-    return BridgeRequest(window.query, _relation(plan), window.context, prefix)
+    return BridgeRequest(window.query, plan.relation, window.context, prefix)
 
 
 def _supports(source: Source, entity: str, known: str, relation: str, role: str) -> bool:
@@ -131,10 +132,7 @@ def resolve(plan: Plan, window: Window, receipt: Receipt, data: dict) -> Binding
         return reject("INCONSISTENT_STATUS")
     if not candidates:
         return reject("MISSING")
-    subjects = tuple(a.text for a in plan.assigned(plan.steps[0]) if a.type == "entity")
-    if len(subjects) != 1:
-        return reject("UNRESOLVED_ROLE")
-    known, = subjects
+    known, = plan.subjects
     role = bridge_role(plan.question, known, request.relation)
     if role is None or bridge_role(window.query, known, request.relation) != role:
         return reject("UNRESOLVED_ROLE")

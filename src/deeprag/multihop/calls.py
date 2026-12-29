@@ -1,4 +1,4 @@
-"""Typed, mock-only dispatch. Re-enter a completed operation from its projected receipt."""
+"""Typed dispatch with a mock-only default. Re-enter a completed operation from its projected receipt."""
 import asyncio
 import json
 import time
@@ -13,7 +13,7 @@ from deeprag.experiments.rerank_calls import usage as rerank_usage
 from deeprag.generation import qwen
 from deeprag.generation.budget import Usage, charge, usage_of
 from deeprag.generation.offline import _object, _reject_constant
-from deeprag.query.tasks import _BRIDGE_SCHEMA, _PLAN_SCHEMA, _validate
+from deeprag.query.tasks import _BRIDGE_SCHEMA, _DECOMPOSITION, _validate
 from deeprag.retrieval import embedding, rerank
 from deeprag.retrieval.dense import sha
 
@@ -62,7 +62,7 @@ def _project(task: str, data: dict, pairs: int, bound: int, output: int) -> dict
         try:
             parsed = json.loads(content, object_pairs_hook=_object, parse_constant=_reject_constant)
             if task in ("plan", "bridge"):
-                _validate(parsed, _PLAN_SCHEMA if task == "plan" else _BRIDGE_SCHEMA)
+                _validate(parsed, _DECOMPOSITION if task == "plan" else _BRIDGE_SCHEMA)
             elif not isinstance(parsed, dict) or parsed.keys() - {"answer", "citations"}:
                 content = "{}"
         except DataError:
@@ -80,9 +80,9 @@ def _project(task: str, data: dict, pairs: int, bound: int, output: int) -> dict
 
 def chat_limit(task: str, body: bytes) -> tuple[Cap, int, int]:
     obj = json.loads(body)
-    name = {"plan": "plan_v1", "bridge": "bridge_v1", "answer": "answer_citations"}[task]
+    names = {"plan": ("plan_v2",), "bridge": ("bridge_v1",), "answer": ("answer_citations",)}[task]
     model = SETTINGS.llm
-    if (obj["response_format"]["json_schema"]["name"] != name or obj["model"] != model.model
+    if (obj["response_format"]["json_schema"]["name"] not in names or obj["model"] != model.model
             or obj["enable_thinking"] is not False or obj["stream"] is not False):
         raise DataError("WRONG_TASK")
     output = obj["max_completion_tokens"]
@@ -145,6 +145,10 @@ class Gateway:
         limit, bound, output = chat_limit(task, body)
         return await self.exchange(task, task, parent, body, limit, bound, output)
 
+    async def bind(self, plan, window, dependency):
+        from deeprag.query import Planner
+        return await Planner(self.mock("bridge", dependency)).bind(plan, window)
+
     def mock(self, task: str, parent: str) -> httpx.MockTransport:
         async def handler(request: httpx.Request) -> httpx.Response:
             if ("authorization" in request.headers
@@ -159,6 +163,9 @@ class Gateway:
             return httpx.Response(200, json=result)
         return httpx.MockTransport(handler)
 
+    async def before_send(self, row: dict, limit: Cap) -> None:
+        """Live cohorts additionally share limits across independent sample journals."""
+
     async def exchange(self, step: str, task: str, parent: str, payload: bytes, limit: Cap,
                        bound: int = 0, output: int = 0, cache: str | None = None) -> dict:
         journal = self.journal
@@ -172,6 +179,7 @@ class Gateway:
                 continue
             if row["state"] == "reserved":
                 self.interrupt("reserved")
+                await self.before_send(row, limit)
                 while "wait" in (dispatch := journal.transition(row, "sent")):
                     if dispatch["wait"] >= journal.remaining():
                         raise DataError("DEADLINE")
@@ -194,38 +202,58 @@ class Gateway:
                 raise DataError(row["receipt"]["reason"])
             raise DataError("FROZEN")
 
+    async def _send(self, request: httpx.Request, service: str) -> httpx.Response:
+        if type(self.transport) is not httpx.MockTransport:
+            raise DataError("MOCK_REQUIRED")
+        return await self.transport.handle_async_request(request)
+
     async def _receive(self, row: dict, payload: bytes, limit: Cap,
                        bound: int, output: int) -> dict:
         journal = self.journal
         task = row["task"]
         model = getattr(SETTINGS, SERVICES[task])
         url = model.base_url + PATHS[row["service"]]
-        if type(self.transport) is not httpx.MockTransport or sha(payload) != row["request"]:
+        if sha(payload) != row["request"]:
             raise DataError("REQUEST_REPLACED")
         request = httpx.Request("POST", url, content=payload, headers={"Content-Type": "application/json"})
         retry_at = 0
+        status = http_reason = None
+        stage = "TRANSPORT"
         try:
             async with asyncio.timeout(min(journal.profile.timeout_seconds, journal.remaining())):
-                reply = await self.transport.handle_async_request(request)
+                reply = await self._send(request, row["service"])
+                status = reply.status_code
+                if status != 200:
+                    http_reason = qwen._http_error(status, {})
                 raw = await reply.aread()
+            stage = "RESPONSE_BODY"
             if len(raw) > 4_194_304:
                 raise DataError("OVERSIZED_RESPONSE")
             data = json.loads(raw, object_pairs_hook=_object, parse_constant=_reject_constant)
+            if not isinstance(data, dict):
+                raise DataError("INVALID_RESPONSE")
+            if status != 200:
+                http_reason = qwen._http_error(status, data)
+            stage = "USAGE_PARSE"
             tokens, nominal = _usage(task, data)
             measured = token_split(task, data)
-            status = reply.status_code
+            stage = "USAGE_CHECK"
             if (tokens > limit.tokens or nominal > limit.nominal
                     or status == 200 and not tokens):
                 raise DataError("USAGE_LIMIT")
-            reason = qwen._http_error(status, data) if status != 200 else None
+            reason = http_reason
             if reason == "RATE_LIMIT":
+                stage = "RETRY_AFTER"
                 retry_at = time.time() + embedding._delay(reply.headers.get("retry-after"))
         except (httpx.ConnectError, httpx.PoolTimeout):
             tokens, nominal, status, reason = 0, 0, None, "NOT_SENT"
             measured = None
         except (httpx.HTTPError, TimeoutError, DataError, ValueError, AttributeError,
-                TypeError, RecursionError):
-            journal.transition(row, "unknown", reason="UNKNOWN_USAGE")
+                TypeError, RecursionError) as exc:
+            # Preserve the reservation. Never persist exception text, headers or response bodies.
+            journal.transition(row, "unknown", reason="UNKNOWN_USAGE", http=status,
+                               http_reason=http_reason, exception=type(exc).__name__,
+                               cause=exc.code if isinstance(exc, DataError) else stage)
             raise DataError("UNKNOWN_USAGE") from None
         cost = Cap(1, tokens, limit.pairs if status is not None else 0, nominal)
         result = None

@@ -2,7 +2,7 @@
 
 DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文档累积证据、给出句级引用并在证据不足时拒答的问答系统。以 HotpotQA 为第一套基准，分别考察检索是否找全证据、答案是否正确，以及额外调用是否值得。
 
-**Phase 1A 支持离线检索、确定性 Mock 和官方脚本复算。** A01–A09 已合并。Phase 1B 已合并，使用 Qwen3.8-Flash 完成 B03 单题及 B04–B05 双协议真实问答、官方评分和断网复算。真实批次限冻结 Smoke 20 题，每题按两个协议各生成一次，默认仍离线。HotpotQA 固定分片保留全部 7,405 条记录，唯一越界 ERROR 仅在准入时隔离。逐题与共享池检索已覆盖 Smoke 20 和 Development 100，Mock 链路仅验证 Smoke。Final 500 保持封存，Reserve 6,784 未参与。实测结果见[进度记录](docs/PROGRESS.md)。
+**Phase 1A 支持离线检索、确定性 Mock 和官方脚本复算。** A01–A09 已合并。Phase 1B 已合并，使用 Qwen3.8-Flash 完成 B03 单题及 B04–B05 双协议真实问答、官方评分和断网复算。真实批次限冻结 Smoke 20 题，每题按两个协议各生成一次，默认仍离线。HotpotQA 固定分片保留全部 7,405 条记录，唯一越界 ERROR 仅在准入时隔离。逐题与共享池检索已覆盖 Smoke 20 和 Development 100，Mock 链路仅验证 Smoke。Final 500 保持封存，Reserve 6,784 未参与。实测结果见[历史结果](docs/RESULTS.md)。
 
 ## Phase 3 固定两跳设计
 
@@ -24,11 +24,33 @@ python -m pytest -q -p no:cacheprovider tests/phase3/test_multihop.py --data-roo
 
 调用时用 `Planner(httpx.MockTransport(handler))` 注入模拟回复。把 `await planner.plan(question)` 放入只读 `QueryContext(plan, scope, strategy)`，以 `next_query(1, None, ctx)` 取得首问。Bridge 用 `make_window(ctx, hits)` 装入外部提供的可见块，再调用 `await planner.bind(plan, window)`。第二步用新上下文记录已访问的首问和对应窗口，调用 `next_query(2, binding, ctx2)`。独立步骤无需窗口，binding 传 None。先查 `stop_reason`，有终止原因时不得继续。
 
-见[执行与回退](docs/DESIGN.md#phase-3-固定两跳)、[配对与消融](docs/EVALUATION_PLAN.md#phase-3-配对设计)、[容量估算](docs/EVALUATION_PLAN.md#phase-3-容量规划)和[三批任务](docs/TASKS.md#phase-3-固定多跳与问题分解)。
+见[执行与回退](docs/DESIGN.md#phase-3-固定两跳)、[配对与消融](docs/EVALUATION_PLAN.md#phase-3-配对设计)、[容量估算](docs/EVALUATION_PLAN.md#phase-3-容量规划)和[剩余任务](docs/TASKS.md#phase-3-固定多跳与问题分解)。
+
+### P3-06～07 配对入口
+
+[experiment](src/deeprag/multihop/experiment.py) 提供 Python 异步入口，按划分、协议和预算档分别运行。默认不联网。Smoke 跑 natural，Development 跑 natural 和 equal，均分 Distractor 与 Pooled。Development Pooled 的自然组同时用同一份 E5 计划进行 raw 检索，重新取证与填槽，不生成消融答案。测试中的[合成示例](tests/phase3/test_experiment.py)使用假传输和仓库外官方脚本。
+
+```bash
+python -m pytest -q tests/phase3/test_experiment.py --data-root=/workspace/deeprag-data
+```
+
+```python
+from deeprag.multihop.experiment import experiment
+from deeprag.evaluation.multihop import evaluate
+
+# cases 按冻结 ID 顺序提供每题的 (Trial, Resources)，由入口派生各臂。
+bundle = await experiment(run_id, cases, ids, "natural", budget, mock=fake_transport)
+# 仅可信评分端持有同序参考记录和官方脚本目录
+report = evaluate(bundle, references, scorer_dir)
+```
+
+- 可信构建端用 `frozen_inputs(split, protocol)` 从固定 bm25-v1 取问题与可见块。按 `scope_for` 绑定作用域。真实输入需已确认的 `live_profile(编码版本, 重排版本)`、以该 profile.space 构造的 DenseIndex、只读 Lite 和 `Resources.pinned` 的两个固定分词器。先在无密钥环境启动并核验本地库，再由可信运行环境向调用端注入各自凭据。
+- 真实入口未获运行授权。先以相同参数和 deployment 运行 `preflight`，按返回的 binding 核准数据、派生文本、服务版本、免费权益与止付、调用及 Token 上限和期限。Budget 的 nominal 按 10⁻¹⁰ 元计，去改写计入自然 E5 组总额。获批后以 deployment、approved_binding 和 data_and_free_limits_confirmed=True 代替 mock。不同批次预先分配互不透支的额度。
+- 同一 run_id 和参数续跑，沿用原账本目录中的 `p306-<run_id>`，未知派发停发核账。结果按题保存。用 Bundle.save 存至仓库外并保留 checksum，离线 Bundle.load 后可重复评分。references 为同序的 sample_id、original_id 和 gold（answer、supporting_facts）。报告含官方输出、配对区间、证据损失、服务用量和单题耗时。Mock 用量只反映模拟，语义支持需另有审核依据。
 
 ## Phase 2 独立检索与复算
 
-固定 Smoke 和 Development 的双协议检索。E1 为 BM25，E2 为 BGE-M3 + Milvus Lite FLAT/COSINE。E3 复用两路前 50 名做 RRF，E4 用非 Pro BGE Reranker 对同一完整融合池打分。见[进度](docs/PROGRESS.md)、[设计](docs/DESIGN.md#33-融合重排和回放)及[评测计划](docs/EVALUATION_PLAN.md#phase-2-检索对照)。
+固定 Smoke 和 Development 的双协议检索。E1 为 BM25，E2 为 BGE-M3 + Milvus Lite FLAT/COSINE。E3 复用两路前 50 名做 RRF，E4 用非 Pro BGE Reranker 对同一完整融合池打分。见[检索结果](docs/RESULTS.md#phase-2-双协议检索)、[设计](docs/DESIGN.md#33-融合重排和回放)及[评测计划](docs/EVALUATION_PLAN.md#phase-2-检索对照)。
 
 在锁定的 Python 3.12 环境和原仓库外目录下，以下命令无需凭据，不启动 Milvus 或调用模型。请分别在对应版本使用。当前分支使用[第三批配置](configs/diagnostics.yaml)，从同版上游原始全榜、封存父池和重排结果离线核对证据流、词项、装箱预算与深度实验。
 
@@ -43,7 +65,7 @@ uv run --locked --offline python -m deeprag.experiments.diagnostics replay
 - 独立核验第一批须在 `872e5870179c124377487bccaef344e0eaa31758` 检出中使用 `uv run --locked --offline python -m deeprag.experiments.dense_eval replay`。需要核对向量时才使用该版的 `dense_eval cache`。
 - [独立配置](configs/dense.yaml)与 Phase 1 的 BM25、装箱及身份规则并存。仓库外 `/workspace/deeprag-data/runs/p201-smoke-development-v1/` 保存计划、账本、向量、库、封榜及评测，参照 `bm25-v1/`。缺失或版本不符时停止。仅 `cache` 读取并检查已封存的向量分片，`replay` 从同版全榜、调用收据和参考数据复算。
 - 已执行流程为 `deeprag.experiments.vectorize plan --tokenizer <本地固定分词器>`、经单独审批的在线向量化、`deeprag.experiments.dense_eval run` 和 `score`。前两步绑定原始开发版本和账户核验，后两步分别发布新榜和评分，禁止覆盖已封存成果。不得删除账本、重新发起本批或复用原授权。检索进程不注入任何模型密钥。
-- `retrieval_only` 排除生成。新语料、新授权域、向量缺失或模型漂移都需要重新核准。第三批合成专项测试用 `uv run --locked --offline pytest -q -p no:cacheprovider tests/phase2/test_diagnostics.py`。适用回归范围和复用依据见[验收记录](docs/PROGRESS.md#phase-2-第三批--2026-12-27)。
+- `retrieval_only` 排除生成。新语料、新授权域、向量缺失或模型漂移都需要重新核准。第三批合成专项测试用 `uv run --locked --offline pytest -q -p no:cacheprovider tests/phase2/test_diagnostics.py`。历史证据见[离线诊断](docs/RESULTS.md#性能与证据)。
 
 ## Phase 1B 配置与离线验收
 
@@ -92,17 +114,7 @@ export PYTHONPATH=src
 .venv/bin/python -m deeprag.experiments.batch replay
 ```
 
-## 五项目标与验证路线
-
-这是面向开放域复杂知识问答的个人 Python 工程项目。先在每题候选段落和有限共享语料中验证跨文档查询、事实比较和证据缺失场景，官方 FullWiki 留作扩展。以下均为计划。
-
-| 目标 | 技术路线 | 需要回答的问题 |
-|---|---|---|
-| 多路召回与检索优化 | BM25、Milvus/BGE-M3、RRF、Cross-Encoder | 切片和 ANN 参数如何影响召回、延迟与资源？ |
-| 自适应检索与多跳推理 | LangGraph、改写、子问题依赖与迭代取证 | 相同预算下，按需多跳比固定策略好在哪里？ |
-| Context Engineering 与证据验证 | 句级追溯、动态 Token 分配、补检、引用校验与拒答 | 减少冗余后能否保留关键证据并减少无依据回答？ |
-| Agent 工具化与工程化 | Python 工具、Function Calling、MCP、FastAPI 与 asyncio | 多轮调用能否正确选工具、受控终止且可追踪？ |
-| 自动化评测与持续优化 | HotpotQA 官方评分、FlashRAG 参考、配对实验与失败归因 | 哪些组件改善了哪些样本，代价和不确定性多大？ |
+技术路线与后续交付见[阶段与目标](#阶段与目标)及[任务表](docs/TASKS.md)。
 
 ## 获取与离线核对
 
@@ -226,7 +238,7 @@ SUMS
 
 - `status` 显示状态、尝试和失败原因计数。未确认的执行结果会阻断续跑，保留现场核查。仅明确的离线 Mock 超时可重试一次。配置、版本、摘要或来源冲突时禁止复用。
 - `score` 从封存输出独立评分，`replay` 只读复算并逐字节核对。两者均不发起检索或生成。Mock 固定取前 10 块，用 1,200 个 Unicode 码点装箱。仅用于验证接口，禁止作为真实问答成绩。
-- `runs/<run_id>/` 含清单、受限输入、检查点、`output/` 事件与预测、`evaluation/` 评分及诊断。查看示例与本批完整证据见[进度记录](docs/PROGRESS.md)。运行器只支持正式 Smoke，原始 ID、题目和标签不得对外展示。
+- `runs/<run_id>/` 含清单、受限输入、检查点、`output/` 事件与预测、`evaluation/` 评分及诊断。检索与装箱证据见[历史结果](docs/RESULTS.md#smoke-装箱与-mock)。运行器只支持正式 Smoke，原始 ID、题目和标签不得对外展示。
 - 全量测试需原始分片、正式冻结、已审评分脚本和 `runs/bm25-v1/` 的 A06 基线。该历史基线供逐字节回归对照，运行 A09 本身无需此目录。若从空目录重建，先按上节使用 `run_id=bm25-v1` 完成 A06 三步，已有证据不覆盖。
 
 在上述离线环境中，使用下列命令运行完整回归。
@@ -245,11 +257,11 @@ SUMS
 | 版本 | 交付目标 | 当前状态 |
 |---|---|---|
 | v0.1 · Phase 1A | 数据、句级映射、BM25、检索评测、官方评分适配与 Mock | [A01–A09](docs/TASKS.md) 离线验收通过并已合并 |
-| v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | [PR #7](https://github.com/Anpunph/DeepRAG/pull/7) 已合并，[双协议 Smoke 验收通过](docs/PROGRESS.md) |
-| v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | [第三批诊断与对照](docs/TASKS.md#第三批--诊断与集中对照)必选项已验收并合并 |
-| v0.3 · Phase 3–4 | 改写、分解、固定与自适应多跳 | [Phase 3 第二批](#phase-3-固定两跳设计)已实现固定两跳模拟执行，真实配对与自适应路由未启动 |
+| v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | [PR #7](https://github.com/Anpunph/DeepRAG/pull/7) 已合并，[双协议 Smoke 验收通过](docs/RESULTS.md#phase-1b-真实问答) |
+| v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | [第三批诊断与对照](docs/RESULTS.md#证据流与排名)必选项已验收并合并 |
+| v0.3 · Phase 3–4 | 改写、分解、固定两跳与 [LangGraph StateGraph 自适应检索](docs/DESIGN.md#自适应检索与反馈) | [Phase 3 第二批](#phase-3-固定两跳设计)已实现固定两跳模拟执行，[配对入口](src/deeprag/multihop/experiment.py)已离线验证，真实实验与自适应路由未启动 |
 | v0.4 · Phase 5 | 证据充分性、补检、引用验证和拒答 | 规划 |
-| v1.0 · Phase 6–7 | API 与工具接入、可靠性、实验及案例交付 | 规划 |
+| v1.0 · Phase 6–7 | [FastAPI、Function Calling、MCP、asyncio 与 Docker 演示](docs/DESIGN.md#6-服务与故障边界)，核心实验交付 | 规划 |
 
 仅完成 1A 时可展示检索和基础评测工程，不宣称已完成真实 Baseline RAG。
 
@@ -258,7 +270,8 @@ SUMS
 | 需要了解 | 文档 |
 |---|---|
 | 开发边界、安全和会话交接 | [AGENTS.md](AGENTS.md) |
-| 当前基线、限制与待确认事项 | [PROGRESS.md](docs/PROGRESS.md) |
+| 当前进度与阻塞 | [PROGRESS.md](docs/PROGRESS.md) |
+| 历史指标、限制与证据 | [RESULTS.md](docs/RESULTS.md) |
 | 阶段依赖、第一项任务和验收条件 | [TASKS.md](docs/TASKS.md) |
 | 上游源码证据和复用边界 | [UPSTREAM_ANALYSIS.md](docs/UPSTREAM_ANALYSIS.md) |
 | 接口、证据流、状态机及持久化 | [DESIGN.md](docs/DESIGN.md) |

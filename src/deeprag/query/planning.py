@@ -11,48 +11,40 @@ from deeprag.data.contracts import DataError, digest
 from deeprag.retrieval.chunks import Chunk
 
 from .bridge import bridge_request, pack_window, resolve
-from .constraints import SLOT, allocation, contains, inspect_query, normalize
+from .constraints import SLOT, contains, inspect_query, normalize, safe
 from .contracts import (
-    Anchor, BindingResult, Check, Plan, QueryContext, QueryDecision, Receipt, Step, Window,
+    BindingResult, Check, Plan, QueryContext, QueryDecision, Receipt, Step, Window,
 )
 from .tasks import OfflineTasks, PlanRequest
 
 
 def _compile(question: str, receipt: Receipt, data: dict) -> Plan:
-    kind = data["kind"]
-    anchors = tuple(Anchor(**row) for row in data["anchors"])
-    by_id = {a.id: a for a in anchors}
-    if (len(by_id) != len(anchors) or len({(a.type, normalize(a.text)) for a in anchors})
-            != len(anchors) or any(not contains(question, a.text) for a in anchors)):
-        raise DataError("INVALID_ANCHOR")
-    if not any(a.type in ("relation", "attribute") for a in anchors):
-        raise DataError("MISSING_RELATION")
+    kind, names, relation = data["kind"], data["subjects"], data["relation"]
+    source = normalize(question)
+    if (len(names) != {"bridge": 1, "comparison": 2, "simple": 0}[kind]
+            or any(not safe(n) or not contains(source, normalize(n)) for n in names)
+            or len(set(map(normalize, names))) != len(names)):
+        raise DataError("INVALID_SUBJECT")
+    if kind == "bridge":
+        if not safe(relation) or normalize(relation) == "none":
+            raise DataError("BRIDGE_RELATION")
+    elif normalize(relation) != "none":
+        raise DataError("UNEXPECTED_BRIDGE")
     steps = []
-    for i, row in enumerate(data["steps"], 1):
+    for i, key in enumerate(("first", "second"), 1):
         dependent = kind == "bridge" and i == 2
-        if row["id"] != i or row["depends_on"] != ([1] if dependent else []):
-            raise DataError("DEPENDENCY_GRAPH")
-        if not set(row["anchor_ids"]) <= by_id.keys():
-            raise DataError("UNKNOWN_ANCHOR")
-        if row["slot"] != (SLOT if dependent else None):
-            raise DataError("INVALID_SLOT")
-        for text in (row["raw"], row["rewrite"]):
-            rest = text.replace(SLOT, "")
-            if (text.count(SLOT) != int(dependent) or "{" in rest or "}" in rest
-                    or dependent and not contains(text, SLOT)):
+        raw, rewrite = data[key]["raw"], data[key]["rewrite"]
+        if kind == "simple" and i == 1:
+            raw = rewrite = question
+        for text in (raw, rewrite):
+            if (text.count(SLOT) != int(dependent) or dependent and not contains(text, SLOT)
+                    or not safe(text.replace(SLOT, " "))):
                 raise DataError("INVALID_SLOT")
-        steps.append(Step(i, tuple(row["depends_on"]), tuple(row["anchor_ids"]),
-                          row["raw"], row["rewrite"], row["slot"], (), ()))
-    if {k for s in steps for k in s.anchor_ids} != by_id.keys():
-        raise DataError("ORPHAN_ANCHOR")
-    plan = Plan(question, receipt, kind, anchors, tuple(steps))
-    checks = allocation(question, kind, anchors, tuple(plan.assigned(s) for s in steps))
-    if kind == "simple":
-        checks += (Check("SIMPLE_ORIGINAL", "", steps[0].raw == question),)
-    evaluated = tuple(replace(s, raw_checks=inspect_query(plan, s, s.raw),
-                              rewrite_checks=inspect_query(plan, s, s.rewrite)) for s in steps)
-    return replace(plan, steps=evaluated, checks=checks,
-                   error=next((c.rule for c in checks if not c.passed), None))
+        steps.append(Step(i, (1,) if dependent else (), raw, rewrite, (), ()))
+    plan = Plan(question, receipt, kind, tuple(names), relation, tuple(steps))
+    return replace(plan, steps=tuple(
+        replace(step, raw_checks=inspect_query(plan, step, step.raw),
+                rewrite_checks=inspect_query(plan, step, step.rewrite)) for step in steps))
 
 
 class Planner:
@@ -132,11 +124,11 @@ def next_query(step: int, binding: BindingResult | None, context: QueryContext) 
     if (type(step) is not int or step not in (1, 2) or type(context.visited) is not tuple
             or not all(type(s) is str and s.strip() for s in
                        (context.scope, context.strategy, *context.visited))
-            or plan.receipt.task != "plan-v1"
+            or plan.receipt.task != "plan-v2"
             or plan.receipt.input_digest != digest(asdict(PlanRequest(plan.question)))):
         raise DataError("INVALID_CONTEXT")
     visited = {fingerprint(q, context.scope, context.strategy) for q in context.visited}
-    checks = list(plan.checks)
+    checks = []
     path = []
     dependent = plan.kind == "bridge" and step == 2
     complete = not dependent
@@ -183,20 +175,18 @@ def next_query(step: int, binding: BindingResult | None, context: QueryContext) 
             return choose(plan.question, "original")
         entity, complete = binding.entity, True
 
-    for source in ("rewrite", "raw"):
+    sources = ("raw",) if context.strategy == "e5_raw" else ("rewrite", "raw")
+    for source in sources:
         text = getattr(current, source)
         validation = getattr(current, source + "_checks")
-        checks.extend(validation)
         if entity is not None:
             text = text.replace(SLOT, entity)
-            after = inspect_query(plan, current, text, entity)
-            checks.extend(after)
-            validation += after
+            validation += (Check("FILL_BOUNDARY", entity, contains(text, entity)),
+                           Check("UNSAFE_QUERY", "", len(text) <= 512 and safe(text)))
+        checks.extend(validation)
         failed = [c.rule for c in validation if not c.passed]
         if not failed:
             return choose(text, source)
         path.append(source + ":" + ",".join(dict.fromkeys(failed)))
-        if plan.kind == "simple":
-            return stop("NO_VALID_REWRITE")
     complete = not dependent
     return choose(plan.question, "original")

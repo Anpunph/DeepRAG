@@ -23,13 +23,6 @@ class Receipt:
 
 
 @dataclass(frozen=True, slots=True)
-class Anchor:
-    id: str
-    type: str
-    text: str
-
-
-@dataclass(frozen=True, slots=True)
 class Check:
     rule: str
     value: str
@@ -40,10 +33,8 @@ class Check:
 class Step:
     id: int
     depends_on: tuple[int, ...]
-    anchor_ids: tuple[str, ...]
     raw: str
     rewrite: str
-    slot: str | None
     raw_checks: tuple[Check, ...]
     rewrite_checks: tuple[Check, ...]
 
@@ -53,9 +44,9 @@ class Plan:
     question: str
     receipt: Receipt
     kind: str | None = None
-    anchors: tuple[Anchor, ...] = ()
+    subjects: tuple[str, ...] = ()
+    relation: str = "none"
     steps: tuple[Step, ...] = ()
-    checks: tuple[Check, ...] = ()
     error: str | None = None
 
     @property
@@ -71,10 +62,6 @@ class Plan:
     @property
     def identity(self) -> str:
         return digest(asdict(self))
-
-    def assigned(self, step: Step) -> tuple[Anchor, ...]:
-        return tuple(a for a in self.anchors if a.id in step.anchor_ids)
-
 
 @dataclass(frozen=True, slots=True)
 class Source:

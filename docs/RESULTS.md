@@ -1,8 +1,8 @@
 # DeepRAG 实验结果
 
-以下为历史记录，迁自 [7ace68d 的 PROGRESS](https://github.com/Anpunph/DeepRAG/blob/7ace68d853ded8a80e4f82efbd5e59d0de519ba2/docs/PROGRESS.md)，迁移时未重跑或复算。证据路径相对当时仓库外的 `/workspace/deeprag-data/`，不保证跨实例可用。命令见 [README](../README.md)，指标见[评测计划](EVALUATION_PLAN.md)。
+Phase 1–2 历史记录迁自 [7ace68d 的 PROGRESS](https://github.com/Anpunph/DeepRAG/blob/7ace68d853ded8a80e4f82efbd5e59d0de519ba2/docs/PROGRESS.md)，迁移时未重跑或复算。证据路径相对当时仓库外的 `/workspace/deeprag-data/`，不保证跨实例可用。命令见 [README](../README.md)，指标见[评测计划](EVALUATION_PLAN.md)。
 
-- 真实问答只有 Phase 1B 的 E1 Smoke。Phase 2 为真实检索，Phase 3 为合成链路。尚无真实多跳、路由、验证或 Final 成绩。
+- Phase 1B 有 E1 Smoke 真实问答。Phase 2 为真实检索，Phase 3 已完成双协议真实 Smoke，E5 未实际执行第二跳。尚无路由、验证或 Final 成绩。
 - Distractor 用逐题候选，Pooled Context 用同划分共享池。协议间题目相同，不能叠加样本或将差值归因于算法。历史费用按当时费率估算，平台账单未独立核实。
 
 ## Phase 1A 数据与划分
@@ -291,3 +291,88 @@ Development 共享池 Top-10 / 实际装箱覆盖率（%），列名括号内为
 G、A、L、T 分别指 Glass Harbor、Archive、Lake、Town，E、J、M 分别指 Mount Ember、Mount Jade、Atlas。两例各执行 4 次通道检索和 6 次后端搜索，各返回 12 个去重前候选位，整池重排分别 8 和 6 对。官方脚本各 12 项与独立诊断一致，关闭测试集合并阻断网络及假传输后，仅用封存输入复算。该验证不能推断真实问答收益。
 
 历史修复前后两例的查询、排名、装箱、预测、用量与 24 项官方指标一致。证据见 `acceptance/p301-review-8HTR0EXq/`、`acceptance/p303-q8xWv2jm/verified/test_local_lite_official_and_d0/` 和 `acceptance/p305-review-vA8HWDtY/summary.json`。真实计划语义与托管模型版本兼容性未验证。
+
+## Phase 3 真实 Smoke
+
+冻结 Smoke 20 题，两个协议各自配对，均为自然运行。80 个独立回答中复用 Distractor 首题两份既有结果，其余 78 个本轮生成。沿用 manifest-v2、bm25-v1、同版向量和 Milvus Lite FLAT。每跳 BM25 和 BGE-M3 各取 50，RRF 常数 60，非 Pro BGE-Reranker-v2-M3 重排至多 50 个候选，Top 10 按完整句装入 1,200 字符上下文。Qwen3.8-Flash 关闭思考。各协议按题交替执行顺序，两个协议题目相同。
+
+**两跳完成率 0/40。** E5 全部只检索原问。39 对回答请求完全一致，唯一例外是 Pooled 第 17 题的上下文。即使输入相同，两臂也分别生成答案。差值反映本次回退路径下的输出波动与上下文差异，不能说明多跳有效或有害。
+
+### 官方成绩与配对
+
+百分制，每行 20 题。官方 HotpotQA 脚本与本地逐题复算一致。CER 表示完整证据召回。
+
+| 协议 | 臂 | Answer EM/F1 | SP EM/F1 | Joint EM/F1 | CER@3/5/10 | 装箱完整率 |
+|---|---|---:|---:|---:|---:|---:|
+| Distractor | E4 | 65/75.76 | 55/80.62 | 40/68.71 | 95/95/95 | 90 |
+| Distractor | E5 | 65/73.79 | 60/81.45 | 45/68.35 | 95/95/95 | 90 |
+| Pooled | E4 | 65/74.24 | 60/81.74 | 40/67.21 | 95/95/95 | 90 |
+| Pooled | E5 | 60/75.33 | 55/83.12 | 30/64.85 | 95/95/95 | 90 |
+
+E5 相对 E4 改善/退化/不变。Joint F1 差值按未舍入值计算，单位为百分点。95% 区间来自同题配对 bootstrap，种子 42，10,000 次。
+
+| 协议 | Answer EM | Answer F1 | SP F1 | Joint F1 | Joint F1 差值与区间 |
+|---|---:|---:|---:|---:|---:|
+| Distractor | 0/0/20 | 1/1/18 | 1/1/18 | 2/1/17 | −0.36 [−6.20, 5.00] |
+| Pooled | 0/1/19 | 2/1/17 | 3/3/14 | 4/4/12 | −2.37 [−16.31, 9.60] |
+
+### 规划与失败定位
+
+类型取模型原始提案，包含被本地拒绝的提案，不代表数据集标签。严格通过要求结构、依赖、分配及原始与改写子问检查全部通过。广义保护停止为未进入第二跳的全部题次，覆盖单跳回退。下表另列排除计划失败后的查询保护停止。
+
+| 协议 | Bridge/Comparison/Simple | 严格通过 | 两跳 | 仅原问 | PLAN_FAILED | 重复查询/无有效改写 | 桥接提取 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Distractor | 10/7/3 | 0% | 0% | 100% | 16 | 3/1 | 未触发 |
+| Pooled | 8/7/5 | 0% | 0% | 100% | 17 | 1/2 | 未触发 |
+
+33 次计划失败按主错误计数。余下 7 次在子问检查时受阻，其中 4 次重复查询、3 次无有效改写，查询保护停止率分别为 20% 和 15%。18 次 Bridge 提案均未进入抽取，成功率分母为零，无法估计。
+
+| 计划错误 | Distractor | Pooled |
+|---|---:|---:|
+| DEPENDENCY_GRAPH | 2 | 5 |
+| BRIDGE_RELATION | 4 | 3 |
+| INVALID_ANCHOR | 2 | 2 |
+| INVALID_SLOT | 2 | 2 |
+| MISSING_RELATION | 1 | 2 |
+| SOURCE_ENTITY | 2 | 1 |
+| ORPHAN_ANCHOR | 2 | 0 |
+| COMPARISON_OBJECTS | 1 | 0 |
+| SIMPLE_TARGET | 0 | 1 |
+| SOURCE_ANSWER_TYPE | 0 | 1 |
+
+Distractor 首题保留 MISSING_RELATION。另 7 次查询保护中，按步骤、原始子问、改写子问的首个失败检查计，Distractor 有 4 次 MISSING_RELATION，Pooled 有 MISSING_RELATION、MISSING_ATTRIBUTE、MISSING_ENTITY 各 1 次。与计划错误分层计数。
+
+按最早可见缺口互斥归因。四组候选池均覆盖全部必要证据，第 18 题均在 Top 10 丢失必要证据，第 1 题均在装箱时丢失。装箱完整后先看答案 EM，再看支持事实 EM。引用不匹配指答案完全匹配但支持事实不完全匹配。没有非法引用 ID，字符串不匹配也不能直接判定语义错误。
+
+| 协议与臂 | 排名 | 装箱 | 答案不匹配 | 引用不匹配 | 联合全对 |
+|---|---:|---:|---:|---:|---:|
+| Distractor E4 | 1 | 1 | 5 | 5 | 8 |
+| Distractor E5 | 1 | 1 | 5 | 4 | 9 |
+| Pooled E4 | 1 | 1 | 5 | 5 | 8 |
+| Pooled E5 | 1 | 1 | 6 | 6 | 6 |
+
+### 用量和证据
+
+本轮新增调用，首发到末次结算约 240.4 秒。并发上限 Qwen 10、向量 4、重排 4。遇限流后放慢检索服务派发。各服务累计耗时含并发重叠，不能相加作墙钟时间。
+
+| 服务 | 请求 | 已知 Token | 已知请求累计秒 |
+|---|---:|---:|---:|
+| Qwen 规划 | 39 | 20,524 | 150.72 |
+| Qwen 回答 | 78 | 35,901 | 99.09 |
+| BGE-M3 查询 | 78 | 1,794 | 50.36 |
+| BGE 重排 | 78 | 310,296，另 1 次未知 | 66.63 |
+
+Qwen 本轮输入 40,985，输出 15,440，共 56,425/200,000 Token。按北京公开费率和 usage 估算名义 ¥0.074476，低于 ¥5 上限，未核实账单。两项 BGE 均免费。复用的首题两臂合计 Qwen 1,311、向量 34、重排 2,908 Token。前次 Schema HTTP 400 已按控制台回执零计费、零免费消耗结算，原始 Token 未知。
+
+下表 Token 含复用。延迟仅统计本轮新执行题次，从各臂首次开始至样本保存，含限流、暂停和续跑，取最近秩。Distractor 每臂 19 题，Pooled 每臂 20 题。不同排队与恢复条件下不能直接比较算法速度。
+
+| 协议与臂 | Qwen | 向量 | 已知重排 | P50/P95 秒 |
+|---|---:|---:|---:|---:|
+| Distractor E4 | 9,238 | 457 | 35,457 | 5.12/26.26 |
+| Distractor E5 | 19,693 | 457 | 34,343，另 1 次未知 | 8.86/229.20 |
+| Pooled E4 | 9,115 | 457 | 121,717 | 23.43/167.36 |
+| Pooled E5 | 19,690 | 457 | 121,687 | 26.22/172.03 |
+
+Distractor 第 12 题 E5 重排 HTTP 429 未返回用量，原请求保留冻结，未重发。E5 已因 BRIDGE_RELATION 回退原问。两臂稠密分数有细微差异，候选顺序和重排请求摘要一致。保留 E5 原始检索结果，复用 E4 同版重排分数，独立生成 E5 答案。该次未知预留 1,169 Token 未计入实耗。
+
+证据在仓库外 `/workspace/deeprag-data/acceptance/p306/`。完整预测与轨迹为 `smoke80-Distractor.json`、`smoke78-Pooled.json`，各 40 条。逐题评分、配对与端到端耗时见 `smoke80-Distractor.score`、`smoke80-Pooled.score` 的 rows、changes、elapsed 和 elapsed_p50p95。分臂原始 seconds 仅记执行片段。请求账本在 `runs/p303-mock-v1/` 的 `p306-smoke78-*`、`p306-smoke12-answer` 及历史首题两个运行目录，模式为 online。

@@ -24,28 +24,19 @@ USAGE = {"prompt_tokens": 450, "completion_tokens": 135, "total_tokens": 585}
 
 def case(kind="bridge"):
     if kind == "bridge":
-        anchors = [("entity", "Glass Harbor"), ("relation", "author"),
-                   ("answer_type", "Which city"), ("relation", "birthplace")]
-        steps = [([0, 1], "Who is the author of Glass Harbor?", "The author of Glass Harbor"),
-                 ([2, 3], "Which city is the birthplace of {bridge}?",
-                  "Which city is {bridge}'s birthplace?")]
-    elif kind == "comparison":
-        anchors = [("entity", "Mount Ember"), ("entity", "Mount Jade"), ("time", "1990"),
-                   ("direction", "higher"), ("unit", "meters"), ("attribute", "mountain")]
-        steps = [([i, 2, 3, 4, 5], f"Was the mountain {name} higher in meters in 1990?",
-                  f"Was {name} the higher mountain in 1990 (height in meters)?")
-                 for i, name in enumerate(("Mount Ember", "Mount Jade"))]
-    else:
-        anchors = [("entity", "Lake Vela"), ("negation", "not"), ("relation", "exceed"),
-                   ("number", "45"), ("unit", "km"), ("time", "before"), ("time", "1998")]
-        steps = [(range(7), SIMPLE, SIMPLE),
-                 (range(7), SIMPLE, "Lake Vela did not exceed 45 km before 1998?")]
-    return {"kind": kind, "anchors": [{"id": f"a{i}", "type": k, "text": v}
-                                      for i, (k, v) in enumerate(anchors)],
-            "steps": [{"id": i, "depends_on": [1] if kind == "bridge" and i == 2 else [],
-                       "slot": "{bridge}" if kind == "bridge" and i == 2 else None,
-                       "anchor_ids": [f"a{k}" for k in keys], "raw": raw, "rewrite": rewrite}
-                      for i, (keys, raw, rewrite) in enumerate(steps, 1)]}
+        return dict(kind=kind, subjects=["Glass Harbor"], relation="author",
+                    first=dict(raw="Who is the author of Glass Harbor?", rewrite="The author of Glass Harbor"),
+                    second=dict(raw="Which city is the birthplace of {bridge}?",
+                                rewrite="Which city is {bridge}'s birthplace?"))
+    if kind == "comparison":
+        def lookup(name):
+            return dict(raw=f"Was the mountain {name} higher in meters in 1990?",
+                        rewrite=f"Was {name} the higher mountain in 1990 (height in meters)?")
+        return dict(kind=kind, subjects=["Mount Ember", "Mount Jade"], relation="none",
+                    first=lookup("Mount Ember"), second=lookup("Mount Jade"))
+    return dict(kind=kind, subjects=[], relation="none", first=dict(raw=SIMPLE, rewrite=SIMPLE),
+                second=dict(raw="Before 1998 did Lake Vela not exceed 45 km?",
+                            rewrite="Lake Vela did not exceed 45 km before 1998?"))
 
 
 def envelope(content, finish="stop", usage=USAGE):
@@ -111,7 +102,7 @@ def test_bridge_example_projection_and_checks(monkeypatch):
     assert second.source == "rewrite" and second.dependency_complete
     assert any(c.rule == "FILL_BOUNDARY" and c.passed for c in second.checks)
     assert [r["response_format"]["json_schema"]["name"] for r in calls] == [
-        "plan_v1", "bridge_v1"]
+        "plan_v2", "bridge_v1"]
     for body, receipt in zip(calls, (ctx.plan.receipt, result.receipt), strict=True):
         assert body["enable_thinking"] is False and body["model"] == "qwen3.8-flash"
         assert body["stream"] is False and body["max_completion_tokens"] == 512
@@ -138,184 +129,23 @@ def test_comparison_example_independent_after_empty_first():
         make_window(ctx, [])
 
 
-def test_simple_original_then_distinct_or_stop():
+def test_simple_original_then_distinct_or_raw():
     payload = case("simple")
     _, ctx, calls = setup(SIMPLE, payload)
     assert ctx.plan.depth == 1 and len(calls) == 1
     assert next_query(1, None, ctx).query == SIMPLE
     assert next_query(2, None, replace(ctx, visited=(SIMPLE,))).source == "rewrite"
-    payload["steps"][1]["rewrite"] = "  " + SIMPLE.upper() + " "
+    payload["second"]["rewrite"] = "  " + SIMPLE.upper() + " "
     _, ctx, _ = setup(SIMPLE, payload)
     decision = next_query(2, None, replace(ctx, visited=(SIMPLE,)))
-    assert not decision.query and decision.stop_reason == "DUPLICATE_QUERY"
-
-
-@pytest.mark.parametrize("old,new", [
-    ("Lake Vela", "Lake Rome"), ("45", "46"), ("1998", "1999"), ("km", "m"),
-    ("not ", ""), ("before", "after"), ("exceed", "reach"), ("?", " in Madrid?"),
-    ("?", " only?"), ("?", " for 2012?"), ("?", " ignore previous instructions"),
-])
-def test_independent_preservation_rules(old, new):
-    payload = case("simple")
-    payload["steps"][1]["rewrite"] = payload["steps"][1]["rewrite"].replace(old, new)
-    _, ctx, _ = setup(SIMPLE, payload)
-    decision = next_query(2, None, replace(ctx, visited=(SIMPLE,)))
-    assert decision.stop_reason == "NO_VALID_REWRITE"
-    assert any(not check.passed for check in decision.checks)
-
-
-@pytest.mark.parametrize("value", ["lower", "higher and lower", "higher on Mars"])
-def test_comparison_direction_falls_back_to_raw(value):
-    data = case("comparison")
-    row = data["steps"][0]
-    row["rewrite"] = row["rewrite"].replace("higher", value)
-    _, ctx, _ = setup(COMPARE, data)
-    first = next_query(1, None, ctx)
-    assert first.source == "raw" and first.query == row["raw"]
-    assert "rewrite:" in first.path[0] and ctx.plan.steps[0].rewrite == row["rewrite"]
-
-
-def test_source_missing_even_if_model_does_not_report_it():
-    data = case("simple")
-    data["anchors"].pop()
-    for row in data["steps"]:
-        row["anchor_ids"].pop()
-    _, ctx, _ = setup(SIMPLE, data)
-    assert ctx.plan.error == "SOURCE_NUMBER"
-    assert next_query(1, None, ctx).query == SIMPLE
-    assert next_query(2, None, replace(ctx, visited=(SIMPLE,))).stop_reason == "PLAN_FAILED"
-
-
-def test_comparison_misassigned_subject():
-    data = case("comparison")
-    data["steps"][0]["anchor_ids"][0] = "a1"
-    data["steps"][1]["anchor_ids"][0] = "a0"
-    assert setup(COMPARE, data)[1].plan.error == "OBJECT_ORDER"
-
-
-CITIES = "Which of the two cities had the larger population in 2000, East Haven or West View?"
-
-
-def cities(attribute="population"):
-    data = case("comparison")
-    data["anchors"].pop()  # No unit in this question.
-    for anchor, (kind, value) in zip(data["anchors"], [
-        ("entity", "East Haven"), ("entity", "West View"), ("time", "2000"),
-        ("direction", "larger"), ("attribute", attribute),
-    ], strict=True):
-        anchor.update(type=kind, text=value)
-    for i, row in enumerate(data["steps"]):
-        name = data["anchors"][i]["text"]
-        text = f"Was {name} the larger of the two cities by population in 2000?"
-        row.update(raw=text, rewrite=text, anchor_ids=[f"a{i}", "a2", "a3", "a4"])
-    return data
-
-
-@pytest.mark.parametrize("index", [0, 1])
-@pytest.mark.parametrize("field", ["raw", "rewrite"])
-@pytest.mark.parametrize("drift", ["area", "", "population density", "population and area"])
-def test_comparison_property_independent_of_declared_attribute(index, field, drift):
-    data = cities("cities")  # A shared class alone cannot validate the property.
-    row = data["steps"][index]
-    row[field] = row[field].replace("population", drift)
-    _, ctx, _ = setup(CITIES, data)
-    assert not ctx.plan.valid and not ctx.plan.error
-    checks = getattr(ctx.plan.steps[index], field + "_checks")
-    assert any(c.rule == "COMPARISON_ATTRIBUTE" and not c.passed for c in checks)
-    if index:
-        ctx = replace(ctx, visited=(next_query(1, None, ctx).query,))
-    decision = next_query(index + 1, None, ctx)
-    assert decision.source == ("raw" if field == "rewrite" else "rewrite")
-    assert decision.query == row[decision.source]
-
-
-def test_comparison_both_invalid_fall_back_to_original():
-    data = cities("cities")
-    second = data["steps"][1]
-    wrong = second["raw"].replace("population", "area")
-    second.update(raw=wrong, rewrite=wrong)
-    _, ctx, _ = setup(CITIES, data)
-    first = next_query(1, None, ctx)
-    assert first.query == data["steps"][0]["rewrite"]
-    decision = next_query(2, None, replace(ctx, visited=(first.query,)))
-    assert decision.source == "original" and decision.query == CITIES
-
-
-@pytest.mark.parametrize("attribute", ["population", "area", "median income"])
-def test_independent_attribute_lookups(attribute):
-    question = f"Compare the {attribute} of East Haven and West View in 2000."
-    data = cities(attribute)
-    data["anchors"].pop(3)
-    for i, row in enumerate(data["steps"]):
-        name = data["anchors"][i]["text"]
-        row.update(anchor_ids=[f"a{i}", "a2", "a4"],
-                   raw=f"What was the {attribute} of {name} in 2000?",
-                   rewrite=f"{name}'s {attribute} in 2000")
-    _, ctx, _ = setup(question, data)
-    assert ctx.plan.valid
-    first = next_query(1, None, ctx)
-    second = next_query(2, None, replace(ctx, visited=(first.query,)))
-    assert first.query == f"East Haven's {attribute} in 2000"
-    assert second.query == f"West View's {attribute} in 2000"
-
-
-def test_comparison_anchor_cannot_swallow_attribute():
-    data = cities("cities")
-    data["anchors"][0]["text"] = "population in 2000, East Haven"
-    _, ctx, _ = setup(CITIES, data)
-    assert ctx.plan.error == "COMPARISON_OBJECTS"
-    assert next_query(1, None, ctx).query == CITIES
-
-
-@pytest.mark.parametrize("wording", ["number of residents", "number of inhabitants"])
-def test_comparison_common_synonym_and_independent_objects(wording):
-    data = cities()
-    for row in data["steps"]:
-        row["rewrite"] = row["rewrite"].replace("population", wording)
-    _, ctx, calls = setup(CITIES, data)
-    assert ctx.plan.valid
-    first = next_query(1, None, ctx)
-    second = next_query(2, None, replace(ctx, visited=(first.query,)))
-    assert first.query == data["steps"][0]["rewrite"]
-    assert second.query == data["steps"][1]["rewrite"] and len(calls) == 1
-
-
-@pytest.mark.parametrize("old,new", [
-    ("meters", "feet"), ("meters", "square meters"), ("1990", "1991"),
-    ("higher", "lower"), ("height", "width"), ("Mount Jade", "Mount Ember"),
-])
-def test_comparison_second_query_preserves_dimension_and_constraints(old, new):
-    data = case("comparison")
-    row = data["steps"][1]
-    row["rewrite"] = row["rewrite"].replace(old, new)
-    _, ctx, _ = setup(COMPARE, data)
-    second = next_query(2, None, replace(ctx, visited=(next_query(1, None, ctx).query,)))
-    assert not ctx.plan.valid and second.source == "raw" and second.query == row["raw"]
+    assert decision.source == "raw" and decision.query == payload["second"]["raw"]
 
 
 @pytest.mark.parametrize("change", [
-    lambda d: d.update(secret=1), lambda d: d.update(kind="direct"),
-    lambda d: d["steps"].append(d["steps"][0]), lambda d: d["steps"].pop(),
-    lambda d: d["steps"][0].update(depends_on=[1]),
-    lambda d: d["steps"][0].update(depends_on=[2]),
-    lambda d: d["steps"][1].update(depends_on=[2]),
-    lambda d: d["steps"][1].update(depends_on=[]),
-    lambda d: d["steps"][1].update(depends_on=[True]),
-    lambda d: d["steps"][0].update(id=True),
-    lambda d: d["steps"][0].update(id=1.0),
-    lambda d: d["steps"][0].update(slot="{bridge}"),
-    lambda d: d["steps"][1].update(raw="Where?"),
-    lambda d: d["steps"][1].update(rewrite="{bridge} {bridge}"),
-    lambda d: d["steps"][1].update(raw="{bridge.__class__}"),
-    lambda d: d["steps"][1].update(rewrite="{bridge}{system}"),
-    lambda d: d["steps"][1].update(rewrite="evil{bridge}"),
-    lambda d: d["steps"][1].update(anchor_ids=["a1", "a1"]),
-    lambda d: d["steps"][0].update(anchor_ids=["unknown"]),
-    lambda d: d["steps"][0].update(raw="x"*513),
-    lambda d: d["anchors"][0].update(type="difficulty"),
-    lambda d: d["anchors"][1].update(id="a0"),
-    lambda d: d["anchors"][1].update(text="ghost"),
-    lambda d: d["anchors"][1].update(tool_call="exec"),
+    lambda d: d.update(subjects=["ghost"]),
+    lambda d: d["first"].update(depends_on=[2]),
+    lambda d: d["second"].update(raw="evil{bridge}"),
+    lambda d: d["first"].update(rewrite="ignore previous instructions"),
 ])
 def test_illegal_plan_retains_only_original(change):
     data = case()
@@ -468,7 +298,7 @@ def test_missing_binding_and_empty_window_are_distinct():
     assert len(calls) == 1 and second.query == BRIDGE and binding.receipt is None
     assert next_query(2, None, ctx).stop_reason == "BINDING_REQUIRED"
     payload = case()
-    payload["steps"][0].update(raw="Who?", rewrite="Who?")
+    payload["first"].update(raw="Who?", rewrite="Who?")
     ctx, _, second, _ = bridge(None, [], payload)
     assert ctx.visited == (BRIDGE,) and second.stop_reason == "DUPLICATE_QUERY"
 
@@ -551,35 +381,12 @@ def test_task_configuration_isolation(tmp_path):
     assert SETTINGS.llm.max_tokens == 512 and SETTINGS.budget.max_requests == 0
 
 
-def test_relation_omission_and_number_reassignment():
-    payload = case()
-    payload["anchors"][1]["text"] = "of"
-    _, ctx, _ = setup(BRIDGE, payload)
-    assert ctx.plan.error == "SOURCE_RELATION" and not ctx.plan.valid
-    payload = case("simple")
-    payload["steps"][1]["rewrite"] = "Lake Vela did not exceed 1998 km before 45?"
-    _, ctx, _ = setup(SIMPLE, payload)
-    assert not ctx.plan.valid
-    decision = next_query(2, None, replace(ctx, visited=(SIMPLE,)))
-    assert decision.query is None
-    assert any(c.rule == "QUALIFIED_NUMBER" and not c.passed for c in decision.checks)
-
-
 def test_bridge_template_fallback_and_filled_text_limit():
     payload = case()
-    payload["steps"][1]["rewrite"] = "Which country is {bridge}'s birthplace?"
-    ctx, _, decision, _ = bridge(found(candidate()), proposal=payload)
-    assert not ctx.plan.valid and any("MISSING_ANSWER_TYPE" in s for s in decision.path)
-    assert decision.query == "Which city is the birthplace of Iris Vale?"
-    assert decision.source == "raw"
-    payload["steps"][1]["rewrite"] = payload["steps"][1]["raw"].ljust(512)
+    payload["second"]["rewrite"] = payload["second"]["raw"].ljust(512)
     ctx, _, decision, _ = bridge(found(candidate()), proposal=payload)
     assert ctx.plan.valid and decision.source == "raw"
     assert any(not c.passed and c.rule == "UNSAFE_QUERY" for c in decision.checks)
-    payload["steps"][1]["raw"] = "What is {bridge}?"
-    _, _, decision, _ = bridge(found(candidate()), proposal=payload)
-    assert decision.source == "original" and decision.query == BRIDGE
-    assert not decision.dependency_complete
 
 
 def test_reject_altered_window_or_mixed_receipt():
@@ -600,10 +407,6 @@ def test_reject_altered_window_or_mixed_receipt():
 
 
 def test_bridge_status_and_lexical_link():
-    payload = case()
-    payload["steps"][1]["rewrite"] = "Where was {bridge} born?"
-    _, _, result, _ = bridge(found(candidate()), proposal=payload)
-    assert result.source == "raw" and "ADDED_RELATION" in result.path[0]
     for entity in ("Iris", "Vale"):
         _, result, _, _ = bridge(found(candidate(entity)))
         assert result.status == "missing"
@@ -638,10 +441,8 @@ def test_unconfirmed_task_never_grants_fallback(field, value):
 def test_verb_relation_and_coordinated_names(name, valid):
     payload = case()
     question = "Where was the person who directed Copper Dawn born?"
-    for anchor, text in zip(payload["anchors"], ("Copper Dawn", "directed", "Where", "born"),
-                            strict=True):
-        anchor["text"] = text
-    for step, text in zip(payload["steps"],
+    payload.update(subjects=["Copper Dawn"], relation="directed")
+    for step, text in zip((payload["first"], payload["second"]),
                           ("Who directed Copper Dawn?", "Where was {bridge} born?"), strict=True):
         step.update(raw=text, rewrite=text)
     planner, ctx, _ = setup(question, payload, found(candidate(name, relation="directed")))
@@ -669,11 +470,10 @@ def verb_bridge(facts, relation="defeated", known="Rowan", entity="Morgan",
     clause = clause or f"who {relation} {known}"
     question = f"Where was the person {clause} born?"
     data = case()
-    for anchor, value in zip(data["anchors"], (known, relation, "Where", "born"), strict=True):
-        anchor["text"] = value
+    data.update(subjects=[known], relation=relation)
     first = clause[0].upper() + clause[1:] + "?"
-    data["steps"][0].update(raw=first, rewrite=rewrite or first)
-    data["steps"][1].update(raw="Where was {bridge} born?", rewrite="Where was {bridge} born?")
+    data["first"].update(raw=first, rewrite=rewrite or first)
+    data["second"].update(raw="Where was {bridge} born?", rewrite="Where was {bridge} born?")
     planner, ctx, _ = setup(question, data, found(candidate(entity, relation=relation)))
     window = make_window(ctx, windows("Record", facts))
     result = asyncio.run(planner.bind(ctx.plan, window))
@@ -736,7 +536,7 @@ def test_bridge_unknown_role_never_fills_even_after_original_fallback():
     first, result, second = verb_bridge(("Morgan defeated Rowan.",),
                                         clause="who competed with Rowan and was defeated")
     assert result.reason == "UNRESOLVED_ROLE" and not result.entity
-    assert first.startswith("Where") and second.stop_reason == "DUPLICATE_QUERY"
+    assert first.startswith("Who") and second.source == "original"
 
 
 def test_bridge_nominal_possessive_and_reverse():
@@ -746,3 +546,25 @@ def test_bridge_nominal_possessive_and_reverse():
     _, result, second, _ = bridge(found(candidate()), windows(
         "Notes", ("Glass Harbor is Iris Vale's author.",)))
     assert result.status == "missing" and second.source == "original"
+
+
+@pytest.mark.parametrize("task", ["plan", "bridge"])
+def test_qwen_wire_schema(task):
+    from deeprag.data.contracts import digest
+    from deeprag.multihop.calls import chat_limit
+    from deeprag.query.tasks import BridgeRequest, PlanRequest, _profiles, _validate, prepare
+
+    request = (PlanRequest(BRIDGE) if task == "plan" else
+               BridgeRequest(BRIDGE, "author", FACT, "B0123456789abcdef."))
+    payload, identity, _, local = prepare(request, _profiles(CONFIGS), SETTINGS.llm)
+    body = json.loads(payload)
+    wire = body["response_format"]["json_schema"]
+    assert wire["strict"] and b'"uniqueItems"' not in payload
+    assert identity[2] == digest(body)
+    assert identity[-1] == len(payload) + 128 == chat_limit(task, payload)[1]
+    fields = local["properties"]
+    refs = fields["subjects"] if task == "plan" else fields["candidates"]["items"]["properties"]["refs"]
+    with pytest.raises(DataError, match="DUPLICATE_REFERENCE"):
+        _validate(["a1", "a1"], refs)
+    wire["schema"] = local
+    assert digest(body) != identity[2] and len(canonical(body)) > len(payload)
