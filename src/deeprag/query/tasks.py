@@ -24,7 +24,7 @@ _DECOMPOSE = _SYSTEM + """Plan two English retrieval queries. Each raw is a natu
 Each rewrite is a concise standalone search phrase with the same meaning. Keep names verbatim,
 dates, numbers, units, negatives, qualifiers and the requested property. Never guess answers.
 comparison: subjects are the two exact names in source order. Ask the same property of each
-independently. Keep all modifiers, subject categories and target attributes in BOTH texts.
+independently. Use the same raw template and the same rewrite template, changing only the subject.
 For relative age use birth dates with the category (e.g. athlete). For chronological order
 look up the event date. Do not add facts or a winner. relation="none".
 bridge: only when one unknown entity is needed. subjects=[one exact known name].
@@ -45,6 +45,9 @@ _BRIDGE = _SYSTEM + (
     "Extract the unique entity for the requested relation and subject. Copy the entity "
     "verbatim from a visible sentence or its title and the relation verbatim from the "
     "request. Cite each supporting S number with the supplied prefix, e.g. prefix + S1. "
+    "Judge the relationship from the cited evidence, not word overlap. Allow synonyms, "
+    "inverse wording with the same meaning, and pronouns with a unique referent. "
+    "Reject reversals, negation and mere co-occurrence. "
     "Do not merge homonyms. Return ambiguous for conflicts or missing with no candidates "
     "if unsupported."
 )

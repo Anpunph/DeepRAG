@@ -58,11 +58,7 @@ def bridge_role(text: str, known: str, relation: str) -> str | None:
         return None
     forms = verb_forms(relation)
     if not forms:
-        noun = normalize(relation)
-        if noun not in {"author", "writer", "director", "producer", "founder", "president",
-                        "capital", "birthplace", "editor", "father", "mother", "parent",
-                        "brother", "sister", "spouse", "son", "daughter", "coach", "manager"}:
-            return None
+        noun = re.escape(normalize(relation).removesuffix(" of"))
         phrase = rf"(?:{noun} of {target}|{target}['’]s {noun})"
         return "nominal" if re.search(rf"(?<!\w){phrase}(?!\w)", text) else None
     return _verb_role(text, target, forms)

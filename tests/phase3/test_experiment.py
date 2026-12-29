@@ -244,7 +244,7 @@ def test_keyword_search_does_not_authorize_unverified_bridge():
     prefix = bridge_request(plan, window).prefix
     data = dict(status="found", candidates=[dict(entity="Morgan", relation="mentor", refs=[prefix + "S1"])])
     result = resolve(plan, window, plan.receipt, data)
-    assert not result.entity and result.reason == "UNRESOLVED_ROLE"
+    assert not result.entity and result.reason == "UNSUPPORTED_ENTITY"
 
 
 def test_compact_keywords_keep_comparison_property():
@@ -252,4 +252,78 @@ def test_compact_keywords_keep_comparison_property():
                         ["Far Shore", "Cloud Walk"],
                         ["Is Far Shore an adventure movie?", "adventure genre Far Shore"],
                         ["Is Cloud Walk an adventure film?", "Cloud Walk genre adventure"])
-    assert plan.valid
+    assert all(c.passed for step in plan.steps for c in step.rewrite_checks)
+
+
+@pytest.mark.parametrize("dimension", ["requests", "tokens", "pairs", "nominal"])
+def test_shared_live_budget_and_resume(dimension):
+    from dataclasses import asdict
+    from deeprag.multihop.experiment import _LiveClient
+
+    budget = Budget.synthetic(3)
+    service = "reranker" if dimension == "pairs" else "llm"
+    cap = ledger.Cap(1, 20, 5 if service == "reranker" else 0, 0 if service == "reranker" else 10)
+    budget = replace(budget, total=replace(budget.total, **{dimension: getattr(cap, dimension)}))
+    rows = [dict(trial=i, arm="e5_natural", service=service, reserved=asdict(cap)) for i in range(2)]
+
+    async def exercise():
+        async with _LiveClient(budget, 1) as client:
+            result = await asyncio.gather(*(client.admit(r, cap) for r in rows), return_exceptions=True)
+            assert isinstance(result[0], list) and result[1].code == "BUDGET_" + dimension.upper()
+            actual = asdict(replace(cap, tokens=12, nominal=cap.nominal // 2))
+            client.account(rows[0], actual, asdict(cap))
+            assert client.remaining["total"]["tokens"] == budget.total.tokens - 12
+        async with _LiveClient(budget, 1) as resumed:
+            resumed.restore(dict(rows[0], state="settled", cost=actual))
+            assert client.remaining == resumed.remaining
+            with pytest.raises(DataError, match="BUDGET_" + dimension.upper()):
+                await resumed.admit(rows[1], cap)
+
+    asyncio.run(exercise())
+
+
+def test_comparison_attribute_drift_uses_shared_raw():
+    from deeprag.query import QueryContext, next_query
+
+    plan = compact_plan("Which city has more people, Pine or Bay?", "comparison", ["Pine", "Bay"],
+                        ["What is Pine's population?", "Pine population"],
+                        ["What is Bay's population?", "Bay area"])
+    ctx = QueryContext(plan, "scope", "e5_natural")
+    first = next_query(1, None, ctx)
+    second = next_query(2, None, replace(ctx, visited=(first.query,)))
+    assert not plan.valid and first.source == second.source == "raw"
+    assert second.query == "What is Bay's population?"
+
+
+def test_resume_across_sample_journals(monkeypatch):
+    from deeprag.multihop.experiment import _ExperimentGateway, _LiveClient
+
+    budget = Budget.synthetic(2)
+    budget = replace(budget, services={**budget.services, "llm": replace(budget.services["llm"], requests=1)})
+    fake = Fake()
+
+    async def send(self, request, service):
+        return fake.handle(request)
+
+    monkeypatch.setattr(_ExperimentGateway, "_send", send)
+
+    def journal(name):
+        trial, resources = example(name=name)
+        batch = ledger.Batch.approve(name, [(trial, resources.index)], budget)
+        j = ledger.Journal(batch, trial)
+        j.recover()
+        j.begin("plan", "root")
+        return j
+
+    async def exercise():
+        async with _LiveClient(budget, 1) as client:
+            await _ExperimentGateway(journal("first"), client, None).plan("root")
+        async with _LiveClient(budget, 1) as resumed:
+            for row in journal("first").records():
+                resumed.restore(row)
+            assert resumed.remaining == client.remaining
+            with pytest.raises(DataError, match="BUDGET_REQUESTS"):
+                await _ExperimentGateway(journal("second"), resumed, None).plan("root")
+        assert len(fake.requests) == 1
+
+    asyncio.run(exercise())

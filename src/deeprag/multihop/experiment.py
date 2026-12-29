@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 
 import httpx
@@ -105,11 +106,37 @@ class _LiveClient(httpx.AsyncClient):
         self.slots = {s: asyncio.Semaphore(getattr(SETTINGS, s).concurrency) for s in PATHS}
         self.recent = {s: [] for s in PATHS}
         self.cooldown = dict.fromkeys(PATHS, 0.)
-        self.remaining = min(budget.total.nominal, budget.services["llm"].nominal)
+        self.remaining = asdict(budget)
         self.stopped = False
         self.frames = {}
 
-    async def admit(self, service, cap):
+    def account(self, row, cost, reserved=None):
+        """One event-loop turn checks and debits all limits, or refunds the unused part."""
+        arm = "e5_natural" if row["arm"] == "e5_raw" else row["arm"]
+        limits = (self.remaining["total"], self.remaining["services"][row["service"]],
+                  self.remaining["arms"][arm])
+        delta = {k: n - (reserved[k] if reserved else 0) for k, n in cost.items()}
+        for key, amount in delta.items():
+            if any(limit[key] < amount for limit in limits):
+                raise DataError("BUDGET_" + key.upper())
+        for limit in limits:
+            for key, amount in delta.items():
+                limit[key] -= amount
+
+    def restore(self, row):
+        # Unsent reservations pass through admit once when resumed.
+        if row["state"] in ("reserved", "cached"):
+            return
+        self.account(row, row["cost"])
+        if row["state"] in ("sent", "unknown", "received"):
+            raise DataError("FROZEN")
+        if row.get("receipt", {}).get("reason") in BLOCKING:
+            raise DataError("DISPATCH_STOPPED")
+        if row.get("sent", 0) > time.time() - 60:
+            self.recent[row["service"]].append([row["sent"], row["cost"]["tokens"]])
+
+    async def admit(self, row, cap):
+        service = row["service"]
         rpm, tpm = ((SETTINGS.llm.rpm, SETTINGS.llm.tpm) if service == "llm" else (120, 200000))
         recent = self.recent[service]
         while True:
@@ -123,9 +150,7 @@ class _LiveClient(httpx.AsyncClient):
             if wait <= 0:
                 break
             await asyncio.sleep(wait)
-        if cap.nominal > self.remaining:
-            raise DataError("BUDGET_NOMINAL")
-        self.remaining -= cap.nominal
+        self.account(row, asdict(cap))
         recent.append([now, cap.tokens])
         return recent[-1]
 
@@ -160,7 +185,7 @@ class _ExperimentGateway(Gateway):
 
     async def before_send(self, row, limit):
         if self.client is not None:
-            self.slot = await self.client.admit(row["service"], limit)
+            self.slot = await self.client.admit(row, limit)
 
     async def _receive(self, row, payload, limit, bound, output):
         if self.client is None:
@@ -169,7 +194,7 @@ class _ExperimentGateway(Gateway):
         try:
             response = await super()._receive(row, payload, limit, bound, output)
             receipt = response["receipt"]
-            client.remaining += limit.nominal - receipt["cost"]["nominal"]
+            client.account(row, receipt["cost"], row["reserved"])
             self.slot[1] = receipt["cost"]["tokens"]
             client.cooldown[service] = max(client.cooldown[service], response["cooldown"])
             if receipt["reason"] in BLOCKING:
@@ -316,23 +341,23 @@ async def experiment(run_id: str, cases: list[tuple[Trial, Resources]], ids: lis
     client = _LiveClient(budget, p.timeout_seconds) if live else None
     width = len(jobs) // len(ids) if live else len(jobs)
     groups = []
+    locks = ExitStack()
     slots = asyncio.Semaphore(SETTINGS.llm.concurrency)
 
     async def run_group(batch, group):
         samples = []
         async with slots:
-            with exclusive(batch.root):
-                for trial, resources in group:
-                    natural = None
-                    if trial.arm == "e5_raw":
-                        parent = replace(trial, arm="e5_natural")
-                        journal = Journal(batch, parent)
-                        root = digest([batch.binding, asdict(parent)])
-                        if journal.node("plan", root):
-                            # Reparse the settled proposal, never dispatch a second plan.
-                            gateway = _ExperimentGateway(journal, None, None)
-                            natural = await gateway.plan(root)
-                    samples.append(await _sample(batch, trial, resources, client, mock, natural))
+            for trial, resources in group:
+                natural = None
+                if trial.arm == "e5_raw":
+                    parent = replace(trial, arm="e5_natural")
+                    journal = Journal(batch, parent)
+                    root = digest([batch.binding, asdict(parent)])
+                    if journal.node("plan", root):
+                        # Reparse the settled proposal, never dispatch a second plan.
+                        gateway = _ExperimentGateway(journal, None, None)
+                        natural = await gateway.plan(root)
+                samples.append(await _sample(batch, trial, resources, client, mock, natural))
         return samples
 
     try:
@@ -342,18 +367,12 @@ async def experiment(run_id: str, cases: list[tuple[Trial, Resources]], ids: lis
             batch = Batch.approve("p306-" + run_id + suffix,
                                   [(t, r.index) for t, r in group], budget,
                                   experiment=p, cohort=binding)
+            locks.enter_context(exclusive(batch.root))
             if live:
                 with batch.transaction(group[0][0]) as state:
                     for history in state["calls"].values():
                         for row in history:
-                            if row["state"] in ("sent", "unknown", "received"):
-                                raise DataError("FROZEN")
-                            if row["state"] != "reserved":
-                                client.remaining -= row["cost"]["nominal"]
-                            if row.get("receipt", {}).get("reason") in BLOCKING:
-                                raise DataError("DISPATCH_STOPPED")
-                            if row.get("sent", 0) > time.time() - 60:
-                                client.recent[row["service"]].append([row["sent"], row["cost"]["tokens"]])
+                            client.restore(row)
             groups.append((batch, group))
         if live:
             for recent in client.recent.values():
@@ -368,6 +387,7 @@ async def experiment(run_id: str, cases: list[tuple[Trial, Resources]], ids: lis
                 raise result
             samples.extend(result)
     finally:
+        locks.close()
         if client:
             await client.aclose()
     return Bundle.seal(dict(run=run_id, mode=p.mode, binding=binding, ids=ids,

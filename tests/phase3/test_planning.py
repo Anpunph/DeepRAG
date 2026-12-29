@@ -245,14 +245,12 @@ def test_entity_mention_alone_is_not_support(evidence):
 
 
 def test_homonyms_and_unreported_conflict():
-    for evidence, reason in [
-        (windows("First", (FACT,)) + windows("Second", ("Iris Vale is a composer.",)),
-         "HOMONYM"),
-        (windows("Notes", (FACT, "Mira Hale is the author of Glass Harbor.")), "CONFLICT"),
-    ]:
-        _, binding, second, _ = bridge(found(candidate()), evidence)
-        assert binding.status == "ambiguous" and binding.reason == reason
-        assert second.query == BRIDGE
+    hits = windows("First", (FACT,)) + windows("Second", ("Iris Vale is a composer.",))
+    _, binding, _, _ = bridge(found(candidate()), hits)
+    assert binding.entity == "Iris Vale"
+    hits = windows("Notes", (FACT, "Mira Hale is the author of Glass Harbor."))
+    _, binding, second, _ = bridge(found(candidate()), hits)
+    assert binding.reason == "CONFLICT" and second.query == BRIDGE
     _, binding, _, _ = bridge(
         found(candidate(), candidate("Mira Hale", refs=("S2",))),
         windows("Notes", (FACT, "Mira Hale is the author of Glass Harbor.")))
@@ -535,7 +533,7 @@ def test_bridge_passive_query_does_not_swap_roles():
 def test_bridge_unknown_role_never_fills_even_after_original_fallback():
     first, result, second = verb_bridge(("Morgan defeated Rowan.",),
                                         clause="who competed with Rowan and was defeated")
-    assert result.reason == "UNRESOLVED_ROLE" and not result.entity
+    assert result.reason == "UNSUPPORTED_ENTITY" and not result.entity
     assert first.startswith("Who") and second.source == "original"
 
 
@@ -568,3 +566,16 @@ def test_qwen_wire_schema(task):
         _validate(["a1", "a1"], refs)
     wire["schema"] = local
     assert digest(body) != identity[2] and len(canonical(body)) > len(payload)
+
+
+@pytest.mark.parametrize("title,text,accepted", [
+    ("Book", "Iris Vale was the writer of Glass Harbor.", True),
+    ("Glass Harbor", "Its author is Iris Vale.", True),
+    ("Books", "Glass Harbor and Blue Sky were published together. Its author is Iris Vale.", False),
+])
+def test_bridge_semantic_support(title, text, accepted):
+    payload = case()
+    payload["first"]["rewrite"] = "Glass Harbor author"
+    _, result, decision, _ = bridge(found(candidate()), windows(title, (text,)), payload)
+    assert (result.entity == "Iris Vale") is accepted
+    assert decision.dependency_complete is accepted

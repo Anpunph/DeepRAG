@@ -1,5 +1,6 @@
 """Two local decisions only. No retrieval, dispatch loop, answer or persistent ledger."""
 
+import re
 from collections.abc import Sequence
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -42,9 +43,24 @@ def _compile(question: str, receipt: Receipt, data: dict) -> Plan:
                 raise DataError("INVALID_SLOT")
         steps.append(Step(i, (1,) if dependent else (), raw, rewrite, (), ()))
     plan = Plan(question, receipt, kind, tuple(names), relation, tuple(steps))
+
+    def paired_checks(field: str):
+        texts = [getattr(step, field) for step in steps]
+        checks = [inspect_query(plan, step, text) for step, text in zip(steps, texts)]
+        if kind == "comparison":
+            # Compare within each variant so a shared transformation (age -> birth date)
+            # needs no synonym dictionary. Fall back as a pair, never mix attributes.
+            targets = [sorted(re.findall(r"\w+", re.sub(
+                r"(?<!\w)" + re.escape(normalize(name)) + r"(?!\w)", " ", normalize(text), count=1)))
+                for name, text in zip(names, texts)]
+            shared = bool(targets[0]) and targets[0] == targets[1]
+            if not shared or not all(c.passed for group in checks for c in group):
+                checks = [group + (Check("COMPARISON_TARGET", field, False),) for group in checks]
+        return checks
+
     return replace(plan, steps=tuple(
-        replace(step, raw_checks=inspect_query(plan, step, step.raw),
-                rewrite_checks=inspect_query(plan, step, step.rewrite)) for step in steps))
+        replace(step, raw_checks=raw, rewrite_checks=rewrite)
+        for step, raw, rewrite in zip(steps, paired_checks("raw"), paired_checks("rewrite"))))
 
 
 class Planner:
