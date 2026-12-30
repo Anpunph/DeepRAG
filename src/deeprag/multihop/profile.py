@@ -1,4 +1,4 @@
-"""Offline admission. Only the trusted caller selects a scope and a fixed strategy."""
+"""Only the trusted caller selects a scope and strategy."""
 import re
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -15,6 +15,7 @@ from deeprag.retrieval.chunks import Chunk, valid_id
 from deeprag.retrieval.dense import BACKEND, DenseIndex, matrix, sha
 
 ARMS = ("e4_natural", "e5_natural", "e4_equal", "e5_equal")
+ADAPTIVE = ("e6_natural", "e6_equal")
 SERVICES = {"plan": "llm", "bridge": "llm", "answer": "llm",
             "embed": "embedding", "rerank": "reranker"}
 PATHS = {"llm": "/chat/completions", "embedding": "/embeddings", "reranker": "/rerank"}
@@ -47,10 +48,17 @@ class Profile:
     def e5_raw(self) -> int:
         return self.e5_natural
 
-    def strategy(self, arm: str) -> HybridPlan:
-        if arm not in ARMS and not (arm == "e5_raw" and self.version.startswith("p306-")):
+    def accepts(self, arm: str) -> bool:
+        return arm in ARMS or (self.version.startswith("p306-") and arm in (*ADAPTIVE, "e5_raw"))
+
+    def depth(self, arm: str) -> int:
+        if not self.accepts(arm):
             raise DataError("INVALID_ARM")
-        depth = getattr(self, arm)
+        # Reserve both E6 rounds up front, even if the graph exits early.
+        return getattr(self, arm.replace("e6_", "e5_"))
+
+    def strategy(self, arm: str) -> HybridPlan:
+        depth = self.depth(arm)
         return replace(hybrid_plan(), mode=self.mode, bm25_depth=depth, dense_depth=depth,
                        pool_size=depth, rrf_k=self.rrf_k, batch_size=depth,
                        max_retries=self.max_retries, timeout_seconds=self.timeout_seconds)
@@ -109,7 +117,8 @@ class Scope:
 
 
 def scope_for(split: str, protocol: str, sample: str, chunks: tuple[Chunk, ...]) -> Scope:
-    if (split not in ("Smoke", "Development") or protocol not in ("Distractor", "Pooled")
+    hotpot = split in ("Smoke", "Development") and protocol in ("Distractor", "Pooled")
+    if (not hotpot and (split, protocol) != ("Mixed", "Mixed")
             or not valid_id(sample) or type(chunks) is not tuple):
         raise DataError("WRONG_SCOPE")
     sentences, titles = {}, {}
@@ -126,7 +135,7 @@ def scope_for(split: str, protocol: str, sample: str, chunks: tuple[Chunk, ...])
         if any(not printable_evidence(s) or re.search(r"\[S\d+\]", s)
                for s in (c.document_title, *c.sentences)):
             raise DataError("UNSAFE_CHUNK")
-    return Scope(split, protocol, sample if protocol == "Distractor" else "shared",
+    return Scope(split, protocol, "shared" if protocol == "Pooled" else sample,
                  digest([c.visible() for c in chunks]))
 
 
@@ -145,13 +154,13 @@ class Trial:
 
     @property
     def hops(self) -> int:
-        return 2 if self.arm.startswith("e5_") else 1
+        return 2 if self.arm.startswith(("e5_", "e6_")) else 1
 
     def validate(self, index: DenseIndex, p: Profile) -> None:
         if (type(self.item) is not QuestionInput or type(self.scope) is not Scope
                 or self.meter not in ("synthetic", "pinned")
-                or self.backend not in ("exact", "lite") or (self.arm not in ARMS and not (
-                    self.arm == "e5_raw" and p.version.startswith("p306-")))):
+                or self.backend not in ("exact", "lite") or not p.accepts(self.arm)
+                or self.scope.protocol == "Mixed" and p.version != "p306-mock-v1"):
             raise DataError("INVALID_TRIAL")
         PlanRequest(self.item.question)
         if (scope_for(self.scope.split, self.scope.protocol, self.item.sample_id, index.chunks)

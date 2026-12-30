@@ -1,0 +1,226 @@
+"""Real LangGraph, isolated workers and synthetic HTTP only. No benchmark inputs."""
+import asyncio
+import json
+from dataclasses import replace
+
+import httpx
+import pytest
+
+from deeprag.data.contracts import DataError
+from deeprag.evaluation.multihop import evaluate
+from deeprag.generation.offline import QuestionInput
+from deeprag.multihop import Budget, Bundle, ledger, profile, scope_for
+from deeprag.multihop.experiment import experiment, live_profile, preflight
+from deeprag.retrieval.dense import DenseIndex
+from test_multihop import BOOKS, PEAKS, Fake, example, gold
+from test_planning import SIMPLE, candidate, case, envelope, found
+
+
+@pytest.fixture(autouse=True)
+def registry(monkeypatch, tmp_path):
+    monkeypatch.setattr(ledger, "REGISTRY", tmp_path / "registry")
+
+
+def inputs(kind="bridge", protocol="Pooled", *, question=None, texts=None, name="one"):
+    trial, resources = example(kind, name=name, texts=texts)
+    split = "Mixed" if protocol == "Mixed" else "Development"
+    scope = scope_for(split, protocol, trial.item.sample_id, resources.index.chunks)
+    p = replace(profile(), version="p306-mock-v1")
+    index = DenseIndex(scope.identity, resources.index.chunks, resources.index.vectors, p.space)
+    item = replace(trial.item, question=question) if question else trial.item
+    return replace(trial, item=item, scope=scope, index=index.version), replace(resources, index=index)
+
+
+def execute(pair, fake, *, budget=None, name="run"):
+    data = asyncio.run(experiment(name, [pair], [pair[0].item.sample_id], "e6",
+                                  budget or Budget.synthetic(1), mock=fake.transport))
+    row, = data.data["samples"]
+    assert row["error"] is None
+    result = row["result"]
+    queries = [t["query"] for t in result["traces"]]
+    assert result["completed"] == len(queries) <= result["planned"] <= 2
+    assert queries == [d["input"][0] for p, d in fake.requests if p == "embeddings"]
+    assert "DO_NOT_KEEP" not in str(data.data)
+    return result
+
+
+def test_direct_only_for_self_contained_mixed_input():
+    fake = Fake()
+    result = execute(inputs(protocol="Mixed", question="Uppercase: Deep Rag", texts=[]), fake)
+    assert result["route"] == "direct" and result["completed"] == 0
+    assert result["prediction"]["answer"] == "DEEP RAG" and not result["prediction"]["citations"]
+    assert not fake.requests and result["packed"] is None
+    ordinary = execute(inputs("simple", "Mixed"), Fake("simple"), name="ordinary")
+    assert ordinary["route"] == "single" and ordinary["completed"] == 1
+
+
+@pytest.mark.parametrize("protocol", ["Distractor", "Pooled"])
+def test_hotpot_cannot_opt_out_even_with_same_text(protocol):
+    pair = inputs("simple", protocol, question="Uppercase: Deep Rag", texts=[])
+    result = execute(pair, Fake("simple"))
+    assert result["completed"] == 1 and result["traces"][0]["query"] == pair[0].item.question
+    assert result["stop"] == "NO_PROGRESS" and result["prediction"]["error"] == "EMPTY_CONTEXT"
+
+
+def test_simple_uses_original_once_and_does_not_emit_labels():
+    fake = Fake("simple")
+    result = execute(inputs("simple"), fake)
+    assert (result["route"], result["route_reason"], result["stop"]) == (
+        "single", "SINGLE_TARGET", "PLAN_COMPLETE")
+    assert [t["query"] for t in result["traces"]] == [SIMPLE]
+    assert set(result["trial"]["item"]) == {"sample_id", "question"}
+    users = [json.loads(d["messages"][1]["content"]) for p, d in fake.requests if p == "completions"]
+    assert users[0] == {"question": SIMPLE}
+    assert users[1] == {"question": SIMPLE, "evidence": result["packed"]["request"]["context"]}
+    assert result["trial"]["item"]["sample_id"] not in str(fake.requests)
+
+
+def test_bridge_uses_bound_entity_and_no_third_hop():
+    fake = Fake()
+    result = execute(inputs(), fake)
+    assert result["route"] == "multi" and result["route_reason"] == "DEPENDENT_SLOT"
+    assert result["progress"][0] == dict(hop=1, pending=[2], seen=["Iris Vale"], reason="GROUNDED_BRIDGE")
+    assert result["binding"]["sources"][0]["title"] == "Glass Harbor"
+    assert [t["query"] for t in result["traces"]] == [
+        "The author of Glass Harbor", "Which city is Iris Vale's birthplace?"]
+    assert result["stop"] == "ROUND_LIMIT" and result["executed_depth"] == 2
+    assert result["packed"]["stats"]["used"] <= 1200 and len(fake.requests) == 7
+
+
+def test_bridge_target_document_already_visible():
+    result = execute(inputs(texts=BOOKS + (("Iris Vale", "She lived in Lume."),)), Fake())
+    assert result["progress"][0]["reason"] == "TARGET_TITLE_VISIBLE"
+    assert result["completed"] == 1 and result["stop"] == "PLAN_COMPLETE"
+    assert result["executed_depth"] == 1
+
+
+@pytest.mark.parametrize("proposal,reason", [
+    (dict(status="missing", candidates=[]), "MISSING"),
+    (found(candidate(), status="ambiguous"), "AMBIGUOUS"),
+    (found(candidate(refs=("S99",))), "UNKNOWN_REF"),
+    (found(candidate(entity="Absent")), "UNSUPPORTED_ENTITY"),
+])
+def test_no_grounding_no_original_retry(proposal, reason):
+    fake = Fake(fail=lambda path, data, n: envelope(proposal) if n == 4 else None)
+    result = execute(inputs(), fake)
+    assert result["progress"][0]["reason"] == reason
+    assert result["completed"] == 1 and result["stop"] == "NO_PROGRESS"
+    assert len(fake.requests) == 5 and not result["binding"]["entity"]
+
+
+def test_normalized_duplicate_after_grounded_fill_never_dispatched():
+    plan = case()
+    plan["first"]["rewrite"] = "Iris Vale author of Glass Harbor"
+    plan["second"]["rewrite"] = "{bridge}   AUTHOR OF Glass Harbor"
+    fake = Fake(plan=plan)
+    result = execute(inputs(), fake)
+    assert result["binding"]["status"] == "found"
+    assert result["stop"] == "DUPLICATE_QUERY" and result["completed"] == 1
+    assert result["decisions"][-1]["query"] is None
+
+
+def test_comparison_both_titles_in_first_projection():
+    result = execute(inputs("comparison"), Fake("comparison"))
+    assert result["route"] == "multi" and result["completed"] == 1
+    assert result["progress"] == [dict(hop=1, seen=["Mount Ember", "Mount Jade"],
+                                       pending=[], reason="BOTH_SUBJECTS_VISIBLE")]
+    assert result["stop"] == "PLAN_COMPLETE" and result["binding"] is None
+
+
+def test_comparison_mentions_only_do_not_count_as_reaching_either_document():
+    texts = [("Atlas", "Mount Ember and Mount Jade are listed here.")]
+    result = execute(inputs("comparison", texts=texts), Fake("comparison"))
+    assert result["progress"] == [dict(hop=1, seen=[], pending=[1, 2], reason="FIRST_SUBJECT_MISSING")]
+    assert result["completed"] == 1 and result["stop"] == "NO_PROGRESS"
+
+
+def test_comparison_second_independent_of_first_text_and_hidden_pool():
+    # The second document exists in the pool. It is below the visible cutoff on hop 1.
+    texts = (("Mount Ember", "Height in meters in 1990 was 900."), PEAKS[0]) + tuple(
+        (f"Notes {i}", "Ember height in meters in 1990.") for i in range(11))
+    plan = case("comparison")
+    for field, name in zip(("first", "second"), plan["subjects"]):
+        plan[field]["rewrite"] = name + " height in meters 1990"
+    fake = Fake("comparison", plan=plan)
+    result = execute(inputs("comparison", texts=texts), fake)
+    assert result["progress"][0]["pending"] == [2]
+    assert result["progress"][0]["seen"] == ["Mount Ember"]
+    assert result["completed"] == 2 and result["executed_depth"] == 1
+    assert [t["query"] for t in result["traces"]] == [
+        "Mount Ember height in meters 1990", "Mount Jade height in meters 1990"]
+    assert {row["title"] for row in result["packed"]["mapping"].values()} >= {
+        "Mount Ember", "Mount Jade"}
+    assert result["window"] is result["binding"] is None
+    assert result["stop"] == "ROUND_LIMIT" and len(fake.requests) == 6
+
+
+def test_bad_plan_settled_falls_back_once():
+    result = execute(inputs(), Fake(plan={**case(), "type": "private-label"}))
+    assert result["plan"]["error"] and result["route"] == "single"
+    assert result["stop"] == "PLAN_FAILED" and result["completed"] == 1
+    assert result["traces"][0]["query"] == result["trial"]["item"]["question"]
+
+
+def test_scope_and_live_admission_before_any_request():
+    trial, res = inputs()
+    fake = Fake()
+
+    class Labeled(QuestionInput):
+        supporting_facts = ["forbidden"]
+
+    with pytest.raises(DataError, match="INVALID_TRIAL"):
+        execute((replace(trial, item=Labeled(trial.item.sample_id, trial.item.question)), res), fake)
+    with pytest.raises(DataError, match="WRONG_SCOPE"):
+        execute((replace(trial, scope=replace(trial.scope, protocol="Mixed")), res), fake)
+    with pytest.raises(DataError, match="MOCK_REQUIRED"):
+        preflight("mixed", [inputs(protocol="Mixed")], [trial.item.sample_id],
+                  "adaptive_natural", Budget.synthetic(3), live_profile("mock-a", "mock-b"))
+    assert not fake.requests
+
+
+def test_shared_budget_blocks_second_query_before_send():
+    budget = Budget.synthetic(1)
+    budget.arms["e6_natural"] = replace(budget.total, requests=4)
+    fake = Fake()
+    with pytest.raises(DataError, match="BUDGET_REQUESTS"):
+        execute(inputs(), fake, budget=budget)
+    assert [p for p, _ in fake.requests] == ["completions", "embeddings", "rerank", "completions"]
+
+
+def test_expired_trial_never_starts_planning(monkeypatch):
+    monkeypatch.setattr(ledger.Journal, "remaining", lambda self: 0)
+    fake = Fake()
+    with pytest.raises(DataError, match="DEADLINE"):
+        execute(inputs(), fake)
+    assert not fake.requests
+
+
+def test_bridge_unknown_usage_freezes_without_answer_or_replan():
+    fake = Fake(fail=lambda path, data, n: httpx.Response(500, json={}) if n == 4 else None)
+    for reason in ("UNKNOWN_USAGE", "FROZEN"):
+        with pytest.raises(DataError, match=reason):
+            execute(inputs(), fake)
+    assert len(fake.requests) == 4
+
+
+@pytest.mark.parametrize("mode,depth", [("natural", 50), ("equal", 25)])
+def test_three_arms_independent_and_resumable(mode, depth, real_root):
+    pair = inputs("comparison")
+    fake = Fake("comparison")
+    args = ("paired", [pair], [pair[0].item.sample_id], "adaptive_" + mode, Budget.synthetic(3))
+    bundle = asyncio.run(experiment(*args, mock=fake.transport))
+    rows = bundle.data["samples"]
+    assert [r["trial"]["arm"] for r in rows] == ["e4_" + mode, "e5_" + mode, "e6_" + mode]
+    assert [r["result"]["completed"] for r in rows] == [1, 2, 1]
+    assert [r["result"]["traces"][0]["depth"] for r in rows] == [50, depth, depth]
+    tasks = [d["response_format"]["json_schema"]["name"] for path, d in fake.requests
+             if path == "completions"]
+    assert tasks.count("plan_v2") == 2 and tasks.count("answer_citations") == 3
+    fake.requests.clear()
+    assert asyncio.run(experiment(*args, mock=fake.transport)) == bundle and not fake.requests
+    scorer = real_root / "upstream/hotpot"
+    report = evaluate(bundle, [gold("comparison")], scorer)
+    assert report["e6_minus_e4"]["paired"]["n"] == report["e6_minus_e5"]["paired"]["n"] == 1
+    assert report["arms"]["e6_" + mode]["rows"][0]["route"] == "multi"
+    with pytest.raises(DataError, match="INCOMPLETE_COHORT"):
+        evaluate(Bundle.seal(dict(bundle.data, samples=rows[:-1])), [gold("comparison")], scorer)

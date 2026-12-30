@@ -5,6 +5,8 @@ description = "Reproducible HotpotQA data preparation for DeepRAG"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "httpx>=0.28.1,<0.29",
+    "langgraph>=1.0,<2",
+    "langsmith>=0.4,<1",
     "milvus-lite==2.4.12",
     "numpy>=2,<3",
     "pyarrow>=21,<26",
@@ -21,6 +23,6 @@ dev = ["pytest>=8.4,<10"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "tests/phase3"]
 addopts = "--strict-markers"
 markers = ["real: requires the original verified validation shard"]
