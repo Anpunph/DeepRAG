@@ -104,7 +104,7 @@ class Fake:
             assert set(user) == {"question"}
             return envelope(self.plan)
         if task == "bridge_v1":
-            assert set(user) == {"target", "relation", "evidence"}
+            assert set(user) == {"question", "subject", "target", "relation", "evidence"}
             return envelope(found(candidate()))
         assert task == "answer_citations" and set(user) == {"question", "evidence"}
         assert user["question"] == QUESTIONS[self.kind]
