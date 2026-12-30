@@ -1,8 +1,8 @@
 """P3-03 and P3-04. No labels, arbitrary filters, scores across queries or implicit hops."""
-import asyncio
 import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from threading import Lock
 from time import perf_counter_ns, process_time_ns
 from typing import Callable
 
@@ -14,7 +14,7 @@ from deeprag.query.contracts import QueryDecision
 from deeprag.retrieval import embedding, rerank
 from deeprag.retrieval.bm25 import CONFIG, Hit
 from deeprag.retrieval.chunks import Chunk
-from deeprag.retrieval.dense import Binding, DenseIndex, Retriever, sha
+from deeprag.retrieval.dense import Binding, DenseIndex, Exact, Retriever, sha
 from deeprag.retrieval.hybrid import HybridRetriever, fuse, ranking
 from deeprag.retrieval.lite import Lite
 
@@ -23,10 +23,38 @@ from .ledger import Cap
 from .profile import Scope, Trial
 
 
-class Exact:
-    """Synthetic CPU control. The Lite integration uses a separate, staged test collection."""
-    def search(self, index: DenseIndex, vector: np.ndarray, k: int) -> list:
-        return index.reference(vector)[:k]
+class ScopedBM25:
+    """One lazy restricted worker. Serialize the entire pipe exchange, even on cancellation."""
+
+    def __init__(self, index: DenseIndex):
+        self.index = index
+        self.version = digest(dict(corpus=index.scope, config=CONFIG,
+                                   chunks=[c.visible() for c in index.chunks]))
+        self.channel = None
+        self.lock = Lock()
+        self.closed = False
+
+    def call(self, payload: dict) -> dict:
+        with self.lock:
+            if self.closed:
+                raise DataError("WORKER_CLOSED")
+            if self.channel is None:
+                self.channel = Channel(dict(corpus_version=self.index.scope,
+                                            chunks=[c.visible() for c in self.index.chunks]))
+            if self.channel.version != self.version:
+                raise DataError("WRONG_INDEX")
+            try:
+                return self.channel.call(payload)
+            except Exception:
+                # An incomplete pipe reply must not be consumed by the next query.
+                self.closed = True
+                raise
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+            if self.channel is not None:
+                self.channel.close()
 
 
 @dataclass(frozen=True)
@@ -57,6 +85,7 @@ class HopContext:
     resources: Resources
     number: int
     parent: str
+    sparse: ScopedBM25
 
 
 @dataclass(frozen=True)
@@ -149,6 +178,8 @@ async def retrieve_hop(query: QueryDecision, scope: Scope, ctx: HopContext) -> H
             or digest(journal.node(step + "_decision", ctx.parent)) != digest(asdict(query))):
         raise DataError("UNAPPROVED_QUERY")
     resources.check(trial, gateway)
+    if ctx.sparse.index.version != resources.index.version:
+        raise DataError("WRONG_SCOPE")
     text, qid = query.query, digest(query.query)
     strategy = profile.strategy(trial.arm)
     depth = strategy.pool_size
@@ -179,34 +210,28 @@ async def retrieve_hop(query: QueryDecision, scope: Scope, ctx: HopContext) -> H
     vector_parent = digest([parent, vector])
     saved = journal.node(step + "_lanes", vector_parent)
     scope_id = scope.identity
-    sparse_version = digest(dict(corpus=scope_id, config=CONFIG,
-                                 chunks=[c.visible() for c in index.chunks]))
+    sparse_version = ctx.sparse.version
     versions = dict(namespace=namespace, bm25=sparse_version, dense=index.version,
                     space=profile.space, scorer=profile.rerank_revision, depth=depth)
     if saved is None:
         journal.begin(step + "_lanes", vector_parent)
-        channel = await asyncio.to_thread(Channel, dict(corpus_version=scope_id,
-                                                        chunks=[c.visible() for c in index.chunks]))
-        try:
-            bm = Retriever(scope_id, index.chunks, sparse_version, channel=channel)
-            dense = Retriever(scope_id, index.chunks, index.version, dense=index,
-                              backend=resources.backend)
-            hybrid = HybridRetriever(bm, dense, strategy)
-            facts = {"trace": {}, "bm25": {"trace": {}},
-                     "dense": {"trace": {}, "vector_query": vector["query"],
-                               "vector": np.frombuffer(raw, dtype="<f4")}}
-            start, cpu = perf_counter_ns(), process_time_ns()
-            await hybrid.search(text, Binding(scope_id, hybrid.version, qid), depth, facts)
-            sparse, flat = facts["bm25"]["trace"], facts["dense"]["trace"]
-            work = dict(search_ns=perf_counter_ns() - start, parent_cpu_ns=process_time_ns() - cpu,
-                        bm25_ns=sparse["ns"], native=len(flat.get("direct", {})) + int(bool(flat)),
-                        exact_scanned=len(index.chunks), bm25_scope=len(index.chunks), lanes=2)
-            merged = facts["trace"]["fusion"]
-            saved = dict(bm25=sparse["ranking"], dense=flat.get("reference", [])[:depth],
-                         work=work, pool=pool_key(text, merged.pool, versions))
-            journal.node(step + "_lanes", vector_parent, saved)
-        finally:
-            channel.close()
+        bm = Retriever(scope_id, index.chunks, sparse_version, channel=ctx.sparse)
+        dense = Retriever(scope_id, index.chunks, index.version, dense=index,
+                          backend=resources.backend)
+        hybrid = HybridRetriever(bm, dense, strategy)
+        facts = {"trace": {}, "bm25": {"trace": {}},
+                 "dense": {"trace": {}, "vector_query": vector["query"],
+                           "vector": np.frombuffer(raw, dtype="<f4")}}
+        start, cpu = perf_counter_ns(), process_time_ns()
+        await hybrid.search(text, Binding(scope_id, hybrid.version, qid), depth, facts)
+        sparse, flat = facts["bm25"]["trace"], facts["dense"]["trace"]
+        work = dict(search_ns=perf_counter_ns() - start, parent_cpu_ns=process_time_ns() - cpu,
+                    bm25_ns=sparse["ns"], native=0,
+                    exact_scanned=len(index.chunks), bm25_scope=len(index.chunks), lanes=2)
+        merged = facts["trace"]["fusion"]
+        saved = dict(bm25=sparse["ranking"], dense=flat.get("reference", []),
+                     work=work, pool=pool_key(text, merged.pool, versions))
+        journal.node(step + "_lanes", vector_parent, saved)
 
     fused = fuse(restore_hits(saved["bm25"], index.catalog, scope_id, versions["bm25"]),
                  restore_hits(saved["dense"], index.catalog, scope_id, versions["dense"]),

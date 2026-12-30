@@ -4,7 +4,7 @@ import json
 import os
 import re
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import asdict, replace
 
 import httpx
@@ -26,7 +26,7 @@ from deeprag.retrieval.lite import Lite
 from .calls import Gateway
 from .ledger import Batch, Budget, Journal
 from .profile import PATHS, Profile, Trial, configuration, profile, scope_for
-from .retrieval import Resources
+from .retrieval import Resources, ScopedBM25
 from .runner import Bundle, Execution, run_two_hops
 
 
@@ -266,7 +266,7 @@ def _key(service: str) -> str:
     return token
 
 
-async def _sample(batch, trial, resources, client, mock, natural):
+async def _sample(batch, trial, resources, client, mock, natural, sparse):
     journal = Journal(batch, trial)
     root = digest([batch.binding, asdict(trial)])
     gateway = _ExperimentGateway(journal, client, mock)
@@ -288,7 +288,7 @@ async def _sample(batch, trial, resources, client, mock, natural):
                 plan = await gateway.plan(root)
             if plan:
                 journal.node("plan", root, asdict(plan))
-            result = await run_two_hops(plan, Execution(gateway, resources, root))
+            result = await run_two_hops(plan, Execution(gateway, resources, root, sparse))
         except DataError as exc:
             if (exc.code.startswith("BUDGET_") or exc.code in BLOCKING or exc.code in {
                     "FROZEN", "UNKNOWN_USAGE", "DISPATCH_STOPPED", "DEADLINE",
@@ -344,23 +344,34 @@ async def experiment(run_id: str, cases: list[tuple[Trial, Resources]], ids: lis
     locks = ExitStack()
     slots = asyncio.Semaphore(SETTINGS.llm.concurrency)
 
+    shared = None
+
     async def run_group(batch, group):
         samples = []
         async with slots:
-            for trial, resources in group:
-                natural = None
-                if trial.arm == "e5_raw":
-                    parent = replace(trial, arm="e5_natural")
-                    journal = Journal(batch, parent)
-                    root = digest([batch.binding, asdict(parent)])
-                    if journal.node("plan", root):
-                        # Reparse the settled proposal, never dispatch a second plan.
-                        gateway = _ExperimentGateway(journal, None, None)
-                        natural = await gateway.plan(root)
-                samples.append(await _sample(batch, trial, resources, client, mock, natural))
+            with ExitStack() as local:
+                sparse = shared
+                for trial, resources in group:
+                    # Distractor changes scope between questions, never between arms.
+                    if sparse is None or sparse.index.version != trial.index:
+                        local.close()
+                        sparse = local.enter_context(closing(ScopedBM25(resources.index)))
+                    natural = None
+                    if trial.arm == "e5_raw":
+                        parent = replace(trial, arm="e5_natural")
+                        journal = Journal(batch, parent)
+                        root = digest([batch.binding, asdict(parent)])
+                        if journal.node("plan", root):
+                            # Reparse the settled proposal, never dispatch a second plan.
+                            gateway = _ExperimentGateway(journal, None, None)
+                            natural = await gateway.plan(root)
+                    samples.append(await _sample(batch, trial, resources, client, mock,
+                                                 natural, sparse))
         return samples
 
     try:
+        if jobs[0][0].scope.protocol == "Pooled":
+            shared = locks.enter_context(closing(ScopedBM25(jobs[0][1].index)))
         for start in range(0, len(jobs), width):
             group = jobs[start:start + width]
             suffix = f"-{start // width}" if live else ""

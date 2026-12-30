@@ -64,6 +64,10 @@ def compare(raw: list, exact: list, k: int) -> dict:
             "changes": [[i, x, y] for i, (x, y) in enumerate(zip(order, expected), 1) if x != y]}
 
 
+class Exact:
+    """Synthetic matrix control without a staged Lite collection."""
+
+
 class DenseIndex:
     def __init__(self, scope: str, chunks: tuple[Chunk, ...], vectors: np.ndarray,
                  namespace: str) -> None:
@@ -82,15 +86,27 @@ class DenseIndex:
         self.name = "c_" + self.version
         self.catalog = {c.chunk_id: c for c in chunks}
 
-    def reference(self, vector: np.ndarray) -> list:
+    def reference(self, vector: np.ndarray, k: int | None = None) -> list:
         matrix(vector[None, :], 1)
         values = self.vectors @ vector
-        return sorted([[k, float(s)] for k, s in zip(self.catalog, values, strict=True)],
-                      key=lambda pair: (-pair[1], pair[0]))
+        # Rows are in chunk_id order. A stable descending sort preserves exact ties.
+        order = np.argsort(-values, kind="stable")[:k]
+        return [[self.chunks[i].chunk_id, float(values[i])] for i in order]
 
     def search(self, vector: np.ndarray, k: int, backend, trace: dict) -> list[Hit]:
         if not self.chunks:
             return []
+        if (type(k) is not int or k <= 0 or backend is None
+                or type(backend) is not Exact and self.name not in backend.ready):
+            raise DataError("UNBOUND_INDEX")
+        ref = self.reference(vector, k)
+        trace["reference"] = ref
+        return [Hit(c.document_id, key, rank, score, self.scope, self.version, c.text,
+                    c.sentence_ids) for rank, (key, score) in enumerate(ref, 1)
+                for c in (self.catalog[key],)]
+
+    def diagnose(self, vector: np.ndarray, k: int, backend, trace: dict) -> None:
+        """Index acceptance only. Native scores never supply the formal ranking."""
         start = perf_counter_ns()
         raw = backend.search(self, vector, len(self.chunks))
         ref = self.reference(vector)
@@ -102,9 +118,6 @@ class DenseIndex:
             elapsed = perf_counter_ns() - start
             trace["direct"][str(depth)] = dict(raw=native, ns=elapsed, **compare(native, ref, depth))
         trace["reference"] = ref
-        return [Hit(c.document_id, key, rank, score, self.scope, self.version, c.text,
-                    c.sentence_ids) for rank, (key, score) in enumerate(ref[:k], 1)
-                for c in (self.catalog[key],)]
 
 
 @dataclass(frozen=True, slots=True)

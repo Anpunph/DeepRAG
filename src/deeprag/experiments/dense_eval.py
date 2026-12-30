@@ -59,7 +59,6 @@ async def warm_cache(scopes: list[Scope]) -> dict:
 
 
 async def _search(scope: Scope, index, db: Lite, cache: dict, first: dict) -> list:
-    engine = Retriever(scope.version, scope.chunks, index.version, dense=index, backend=db)
     channel = Channel({"corpus_version": scope.version,
                        "chunks": [c.visible() for c in scope.chunks]})
     records = []
@@ -75,12 +74,10 @@ async def _search(scope: Scope, index, db: Lite, cache: dict, first: dict) -> li
                 await lexical.search(query, old, k, {"trace": {}})
             bm, trace = {}, {}
             await lexical.search(query, old, k, {"trace": bm})
-            hits = await engine.search(query, binding, k, {
-                "trace": trace, "vector": vector, "vector_query": binding.query})
+            await asyncio.to_thread(index.diagnose, vector, k, db, trace)
             prior = first[digest([scope.version, sample])]
             if (prior["key"] != vector_key("query", query)
-                    or prior["raw"] != trace["direct"][str(k)]["raw"]
-                    or [[h.chunk_id, h.score] for h in hits] != trace["reference"][:k]):
+                    or prior["raw"] != trace["direct"][str(k)]["raw"]):
                 raise DataError("RESTART_MISMATCH")
             records.append({"sample_id": sample, "query": binding.query, "corpus_version": scope.version,
                             "index_version": index.version, "error": None, "bm25": bm,

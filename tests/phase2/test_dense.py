@@ -39,6 +39,7 @@ def test_two_scopes_restart_and_idempotence(tmp_path):
             scope = Binding(index.scope, index.version, digest("test"))
             ctx = {"vector": q, "vector_query": scope.query, "trace": {}}
             results = asyncio.run(engine.search("test", scope, 50, ctx))
+            assert set(ctx["trace"]) == {"reference"}
             assert len(results) == 4 and all(h.score < 0.5 for h in results)
             assert store.search(other, q, 1)[0][1] > 0.99
             assert all(h.sentence_ids == index.catalog[h.chunk_id].sentence_ids for h in results)
@@ -115,3 +116,23 @@ def test_partial_writes_and_reject_corruption(tmp_path, monkeypatch):
         db.client.flush(index.name)
         with pytest.raises(DataError):
             db.verify(index)
+
+
+def test_formal_top_k_keeps_ties_and_skips_native_diagnostics():
+    target = fixture()
+    index = DenseIndex(target.scope, target.chunks, np.repeat(target.vectors[:1], 4, axis=0),
+                       digest("version"))
+    q = target.vectors[0]
+    backend = SimpleNamespace(ready=set(), search=pytest.fail)
+    with pytest.raises(DataError, match="UNBOUND_INDEX"):
+        index.search(q, 2, backend, {})
+    backend.ready.add(index.name)
+    trace = {}
+    hits = index.search(q, 2, backend, trace)
+    assert [h.chunk_id for h in hits] == sorted(index.catalog)[:2]
+    assert trace == {"reference": index.reference(q)[:2]}
+    backend.search = lambda idx, v, k: list(reversed(idx.reference(v)))[:k]
+    audit = {}
+    index.diagnose(q, 2, backend, audit)
+    assert audit["direct"]["2"]["changes"]
+    assert audit["reference"][:2] == trace["reference"]

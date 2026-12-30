@@ -269,7 +269,7 @@ def _rebuild(bundle: Bundle) -> tuple[dict, dict]:
             raise DataError("TRACE_VERSION_DRIFT")
         work = trace.work
         if (any(type(v) is not int or v < 0 for v in work.values())
-                or work["native"] != (3 if trace.dense else 0) or work["lanes"] != 2
+                or work["native"] != 0 or work["lanes"] != 2
                 or work["exact_scanned"] != work["bm25_scope"]
                 or len(trace.dense) != min(work["exact_scanned"], trace.depth)
                 or len(trace.chunks) > work["bm25_scope"]):
