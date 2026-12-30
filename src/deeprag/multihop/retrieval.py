@@ -226,8 +226,9 @@ async def retrieve_hop(query: QueryDecision, scope: Scope, ctx: HopContext) -> H
         await hybrid.search(text, Binding(scope_id, hybrid.version, qid), depth, facts)
         sparse, flat = facts["bm25"]["trace"], facts["dense"]["trace"]
         work = dict(search_ns=perf_counter_ns() - start, parent_cpu_ns=process_time_ns() - cpu,
-                    bm25_ns=sparse["ns"], native=0,
-                    exact_scanned=len(index.chunks), bm25_scope=len(index.chunks), lanes=2)
+                    bm25_ns=sparse["ns"], native=flat.get("native", 0),
+                    exact_scanned=flat.get("exact_scanned", 0),
+                    bm25_scope=len(index.chunks), lanes=2)
         merged = facts["trace"]["fusion"]
         saved = dict(bm25=sparse["ranking"], dense=flat.get("reference", []),
                      work=work, pool=pool_key(text, merged.pool, versions))

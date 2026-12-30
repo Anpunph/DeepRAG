@@ -39,7 +39,7 @@ def test_two_scopes_restart_and_idempotence(tmp_path):
             scope = Binding(index.scope, index.version, digest("test"))
             ctx = {"vector": q, "vector_query": scope.query, "trace": {}}
             results = asyncio.run(engine.search("test", scope, 50, ctx))
-            assert set(ctx["trace"]) == {"reference"}
+            assert ctx["trace"] == dict(native=1, exact_scanned=4, reference=index.reference(q))
             assert len(results) == 4 and all(h.score < 0.5 for h in results)
             assert store.search(other, q, 1)[0][1] > 0.99
             assert all(h.sentence_ids == index.catalog[h.chunk_id].sentence_ids for h in results)
@@ -123,16 +123,39 @@ def test_formal_top_k_keeps_ties_and_skips_native_diagnostics():
     index = DenseIndex(target.scope, target.chunks, np.repeat(target.vectors[:1], 4, axis=0),
                        digest("version"))
     q = target.vectors[0]
-    backend = SimpleNamespace(ready=set(), search=pytest.fail)
+    calls = []
+
+    def reverse_ties(idx, v, k):
+        calls.append(k)
+        return list(reversed(idx.reference(v)))[:k]
+
+    backend = SimpleNamespace(ready=set(), search=reverse_ties)
     with pytest.raises(DataError, match="UNBOUND_INDEX"):
         index.search(q, 2, backend, {})
     backend.ready.add(index.name)
     trace = {}
     hits = index.search(q, 2, backend, trace)
     assert [h.chunk_id for h in hits] == sorted(index.catalog)[:2]
-    assert trace == {"reference": index.reference(q)[:2]}
-    backend.search = lambda idx, v, k: list(reversed(idx.reference(v)))[:k]
+    assert calls == [3, 4]
+    assert trace == dict(native=2, exact_scanned=4, reference=index.reference(q)[:2])
     audit = {}
     index.diagnose(q, 2, backend, audit)
     assert audit["direct"]["2"]["changes"]
     assert audit["reference"][:2] == trace["reference"]
+
+
+def test_only_native_candidates_are_rescored(monkeypatch):
+    index = fixture(n=11)
+    q = index.vectors[0]
+    # Deliberately omit the best matrix match and reverse the next two near-ties.
+    candidates = index.reference(q)[1:4]
+    raw = [[candidates[1][0], .5], [candidates[0][0], .5], [candidates[2][0], .1]]
+    backend = SimpleNamespace(ready={index.name}, search=lambda idx, v, k: raw[:k])
+    monkeypatch.setattr(index, "reference", pytest.fail)
+    trace = {}
+    hits = index.search(q, 2, backend, trace)
+    assert [[h.chunk_id, h.score] for h in hits] == candidates[:2]
+    assert trace == dict(native=1, exact_scanned=3, reference=candidates[:2])
+    raw[0][0] = raw[1][0]
+    with pytest.raises(DataError, match="DENSE_MEMBERSHIP"):
+        index.search(q, 2, backend, {})

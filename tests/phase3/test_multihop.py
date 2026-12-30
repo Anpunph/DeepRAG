@@ -543,7 +543,7 @@ def test_local_lite_official_and_disconnected_replay(real_root, tmp_path, monkey
             pair = replace(trial, meter="pinned"), res
             batch = approve(pair, name=kind)
             result = execute(batch, pair, Fake(kind))
-            assert result.data["work"]["native_searches"] == 0
+            assert result.data["work"]["native_searches"] == 2
             scored = score(result, gold(kind), real_root / "upstream/hotpot")
             assert len(scored.data["original"]["metrics"]) == 12
             assert scored.data["evaluation"]["diagnostics"]["n"] == 1

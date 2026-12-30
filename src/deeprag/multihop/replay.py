@@ -14,7 +14,7 @@ from deeprag.query.planning import _compile
 from deeprag.query.tasks import BridgeRequest, PlanRequest, _parse, _profiles, prepare
 from deeprag.retrieval import embedding, rerank
 from deeprag.retrieval.chunks import Chunk, valid_id
-from deeprag.retrieval.dense import sha
+from deeprag.retrieval.dense import candidate_limits, sha
 
 from .calls import chat_limit, check_charge
 from .ledger import Cap, check_history
@@ -268,10 +268,13 @@ def _rebuild(bundle: Bundle) -> tuple[dict, dict]:
                 or trace.versions["scorer"] != config["profile"]["rerank_revision"]):
             raise DataError("TRACE_VERSION_DRIFT")
         work = trace.work
-        if (any(type(v) is not int or v < 0 for v in work.values())
-                or work["native"] != 0 or work["lanes"] != 2
-                or work["exact_scanned"] != work["bm25_scope"]
-                or len(trace.dense) != min(work["exact_scanned"], trace.depth)
+        size = work["bm25_scope"]
+        if any(type(v) is not int or v < 0 for v in work.values()):
+            raise DataError("INVALID_WORK")
+        counts = (enumerate(candidate_limits(size, trace.depth), 1)
+                  if trial.backend == "lite" and size else [(0, size)])
+        if ((work["native"], work["exact_scanned"]) not in counts or work["lanes"] != 2
+                or len(trace.dense) != min(size, trace.depth)
                 or len(trace.chunks) > work["bm25_scope"]):
             raise DataError("INVALID_WORK")
     ranking, packed = delivery(trial, traces)
