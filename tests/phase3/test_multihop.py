@@ -1035,3 +1035,44 @@ def test_shared_bm25_concurrent_replies():
         ids = [row["ranking"][0][0] for row in rows]
         assert [res.index.catalog[k].document_title for k in ids] == ["A", "B", "A"]
     assert worker.channel.process.poll() is not None
+
+
+def test_original_fallback_retains_shared_ranks_and_exclusive_positions():
+    first, second = artificial(1, "ABCD"), artificial(2, "BAEF")
+    second.decision["source"] = "original"
+    traces = [first, second]
+    old = merge(traces)
+    new = merge(traces, original_fallback=True)
+
+    def titles(ranking):
+        return "".join(ranking.catalog[k].document_title for k in ranking.order)
+
+    assert titles(old) == "ABCEDF"
+    # C and D remain at positions 3 and 4 of the first list, after E and F on ties.
+    assert titles(new) == "BAECFD"
+    assert replace(new, order=old.order) == old
+    with pytest.raises(DataError, match="MERGE_ORDER"):
+        validate_merge(traces, old, original_fallback=True)
+    with pytest.raises(DataError, match="MERGE_ORDER"):
+        validate_merge(traces, new)
+    second.decision["source"] = "rewrite"
+    with pytest.raises(DataError, match="INVALID_FALLBACK"):
+        merge(traces, original_fallback=True)
+
+
+def test_original_priority_is_specific_to_e5_v2_and_exact_fallback():
+    from deeprag.multihop.runner import delivery
+
+    trial, _ = example(arm="e5_v2_equal")
+    a, b = artificial(1, "AB"), artificial(2, "BA")
+    b.decision["source"] = "original"
+    traces = [a, b]
+    legacy = merge(traces).order
+    assert delivery(trial, traces)[0]["order"] == legacy  # not the actual question
+    trial = replace(trial, item=replace(trial.item, question=b.query))
+    assert delivery(trial, traces)[0]["order"] == legacy[::-1]
+    for arm in ("e5_equal", "e6_equal"):
+        assert delivery(replace(trial, arm=arm), traces)[0]["order"] == legacy
+    b.decision["source"] = "rewrite"
+    assert delivery(trial, traces)[0]["order"] == legacy
+    assert delivery(trial, [a])[0]["order"] == legacy

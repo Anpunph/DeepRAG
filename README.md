@@ -10,6 +10,8 @@ DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文
 
 沿用 [experiment 入口](src/deeprag/multihop/experiment.py)。`comparison="e6"` 单独运行模拟 E6，`"adaptive_natural"` 轮换运行 E4/E5/E6，Development 另支持 `"adaptive_equal"`。显式传入 `mock=httpx.MockTransport(handler)` 和覆盖各臂的 Budget。构造示例见[测试](tests/phase4/test_adaptive.py)。样本 result 中的 route、route_reason、progress、traces、completed、stop 分别记录首选路线、原因、进展、实际查询与榜单、轮数和停止原因。HotpotQA 三臂的 evaluate 报告保留 E5−E4，新增 e6_minus_e4 与 e6_minus_e5。Mixed 仅供离线运行并单列评测。
 
+固定两跳专项对照也使用该入口。`comparison="e5_v2_natural"` 配对原 E5 与 E5-v2，Development 另支持 `"e5_v2_equal"`。两臂分别分配同额预算，`evaluate` 的 `paired` 差值为 v2−E5。仅第二跳回退原问时改变合榜，见[离线对照](docs/RESULTS.md#e5-v2-原问回退融合)。
+
 在无凭据环境运行。包含三臂评分的两项用例只需仓库外已核验的官方脚本，省略数据目录参数则跳过这两项。
 
 ```bash
