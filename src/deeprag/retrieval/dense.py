@@ -64,6 +64,20 @@ def compare(raw: list, exact: list, k: int) -> dict:
             "changes": [[i, x, y] for i, (x, y) in enumerate(zip(order, expected), 1) if x != y]}
 
 
+class Exact:
+    """Synthetic matrix control without a staged Lite collection."""
+
+
+def candidate_limits(size: int, k: int):
+    """Probe one rank beyond K, widening only for a tie or numerical overlap."""
+    limit = min(size, k + 1)
+    while limit:
+        yield limit
+        if limit == size:
+            break
+        limit = min(size, 2 * limit)
+
+
 class DenseIndex:
     def __init__(self, scope: str, chunks: tuple[Chunk, ...], vectors: np.ndarray,
                  namespace: str) -> None:
@@ -81,16 +95,59 @@ class DenseIndex:
         self.version = digest(self.spec)
         self.name = "c_" + self.version
         self.catalog = {c.chunk_id: c for c in chunks}
+        self.positions = {key: i for i, key in enumerate(ids)}
 
-    def reference(self, vector: np.ndarray) -> list:
+    def reference(self, vector: np.ndarray, k: int | None = None) -> list:
         matrix(vector[None, :], 1)
         values = self.vectors @ vector
-        return sorted([[k, float(s)] for k, s in zip(self.catalog, values, strict=True)],
-                      key=lambda pair: (-pair[1], pair[0]))
+        # Rows are in chunk_id order. A stable descending sort preserves exact ties.
+        order = np.argsort(-values, kind="stable")[:k]
+        return [[self.chunks[i].chunk_id, float(values[i])] for i in order]
+
+    def _rescore(self, raw: list, vector: np.ndarray, k: int) -> list:
+        # Preserve the pinned float32 GEMV four-row groups and its partial tail.
+        # Empty slots are zero padding, never vectors outside the native candidates.
+        rows = np.array([self.positions[key] for key, _ in raw])
+        blocks, groups = np.unique(rows // 4, return_inverse=True)
+        slots = groups * 4 + rows % 4
+        size = 4 * len(blocks) - max(0, 4 * (blocks[-1] + 1) - len(self.chunks))
+        candidates = np.zeros((size, DIM), dtype=self.vectors.dtype)
+        candidates[slots] = self.vectors[rows]
+        values = (candidates @ vector)[slots]
+        scored = [[key, float(score)] for (key, _), score in zip(raw, values, strict=True)]
+        return sorted(scored, key=lambda pair: (-pair[1], pair[0]))[:k]
 
     def search(self, vector: np.ndarray, k: int, backend, trace: dict) -> list[Hit]:
         if not self.chunks:
             return []
+        if (type(k) is not int or k <= 0 or backend is None
+                or type(backend) is not Exact and self.name not in backend.ready):
+            raise DataError("UNBOUND_INDEX")
+        size = len(self.chunks)
+        if type(backend) is Exact:
+            ref = self.reference(vector, k)
+            trace.update(native=0, exact_scanned=size)
+        else:
+            for calls, limit in enumerate(candidate_limits(size, k), 1):
+                raw = backend.search(self, vector, limit)
+                keys = {key for key, _ in raw}
+                if len(raw) != limit or len(keys) != limit or not keys <= self.positions.keys():
+                    raise DataError("DENSE_MEMBERSHIP")
+                scores = [score for _, score in raw]
+                if not all(map(math.isfinite, scores)) or scores != sorted(scores, reverse=True):
+                    raise DataError("DENSE_ORDER")
+                # Both sides of the cut may differ from the reference by EPS.
+                if limit == size or scores[k - 1] - scores[-1] > 2 * EPS:
+                    break
+            ref = self._rescore(raw, vector, k)
+            trace.update(native=calls, exact_scanned=limit)
+        trace["reference"] = ref
+        return [Hit(c.document_id, key, rank, score, self.scope, self.version, c.text,
+                    c.sentence_ids) for rank, (key, score) in enumerate(ref, 1)
+                for c in (self.catalog[key],)]
+
+    def diagnose(self, vector: np.ndarray, k: int, backend, trace: dict) -> None:
+        """Index acceptance only. Native scores never supply the formal ranking."""
         start = perf_counter_ns()
         raw = backend.search(self, vector, len(self.chunks))
         ref = self.reference(vector)
@@ -102,9 +159,6 @@ class DenseIndex:
             elapsed = perf_counter_ns() - start
             trace["direct"][str(depth)] = dict(raw=native, ns=elapsed, **compare(native, ref, depth))
         trace["reference"] = ref
-        return [Hit(c.document_id, key, rank, score, self.scope, self.version, c.text,
-                    c.sentence_ids) for rank, (key, score) in enumerate(ref[:k], 1)
-                for c in (self.catalog[key],)]
 
 
 @dataclass(frozen=True, slots=True)

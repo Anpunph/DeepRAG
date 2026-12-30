@@ -30,7 +30,17 @@ def inputs(split, protocol, comparison):
     ("Development", "Distractor", "equal"),
     ("Development", "Pooled", "natural"),
 ])
-def test_pairs(split, protocol, comparison, real_root):
+def test_pairs(split, protocol, comparison, real_root, monkeypatch):
+    from deeprag.multihop import retrieval
+
+    workers = []
+    channel = retrieval.Channel
+
+    def open_worker(config):
+        workers.append(channel(config))
+        return workers[-1]
+
+    monkeypatch.setattr(retrieval, "Channel", open_worker)
     args = inputs(split, protocol, comparison)
     fake = Fake()
     data = asyncio.run(experiment(*args, mock=fake.transport))
@@ -48,6 +58,7 @@ def test_pairs(split, protocol, comparison, real_root):
     fake.requests.clear()
     assert asyncio.run(experiment(*args, mock=fake.transport)) == data
     assert not fake.requests
+    assert len(workers) == 1 and workers[0].process.poll() is not None
     from deeprag.evaluation.multihop import evaluate
     report = evaluate(data, [gold("bridge")], real_root / "upstream/hotpot")
     assert report["paired"]["n"] == 1

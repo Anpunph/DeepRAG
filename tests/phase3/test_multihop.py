@@ -19,6 +19,7 @@ from deeprag.multihop import (
 from deeprag.multihop import ledger
 from deeprag.multihop.calls import Gateway
 from deeprag.multihop.ledger import Journal
+from deeprag.multihop.retrieval import ScopedBM25
 from deeprag.multihop.runner import original
 from deeprag.retrieval import embedding
 from deeprag.retrieval.bm25 import Hit
@@ -268,7 +269,12 @@ def test_scope_version_derived_query_and_order_rejections():
                                     (q, replace(trial.scope, protocol="Pooled"), 1),
                                     (q, trial.scope, 3)):
         with pytest.raises(DataError, match="UNAPPROVED_QUERY"):
-            asyncio.run(retrieve_hop(decision, scope, HopContext(gate, res, number, "parent")))
+            ctx = HopContext(gate, res, number, "parent", ScopedBM25(res.index))
+            asyncio.run(retrieve_hop(decision, scope, ctx))
+    other = example(name="other")[1]
+    with pytest.raises(DataError, match="WRONG_SCOPE"):
+        asyncio.run(retrieve_hop(q, trial.scope, HopContext(gate, res, 1, "parent",
+                                                             ScopedBM25(other.index))))
     assert not fake.requests
 
 
@@ -537,7 +543,7 @@ def test_local_lite_official_and_disconnected_replay(real_root, tmp_path, monkey
             pair = replace(trial, meter="pinned"), res
             batch = approve(pair, name=kind)
             result = execute(batch, pair, Fake(kind))
-            assert result.data["work"]["native_searches"] == 6
+            assert result.data["work"]["native_searches"] == 2
             scored = score(result, gold(kind), real_root / "upstream/hotpot")
             assert len(scored.data["original"]["metrics"]) == 12
             assert scored.data["evaluation"]["diagnostics"]["n"] == 1
@@ -859,7 +865,7 @@ def test_resealed_inconsistency(portable, case_id, reason, monkeypatch, tmp_path
     elif case_id == "dispatch":
         row.pop("sent")
     elif case_id == "lanes":
-        result["traces"][0]["work"]["native"] = 0
+        result["traces"][0]["work"]["native"] = 1
     elif case_id == "missing":
         row.pop("receipt")
     elif case_id == "absent":
@@ -1013,3 +1019,19 @@ def test_unsealed_lost_attempt_is_not_redispatched(stage):
     with pytest.raises(DataError, match="ATTEMPT_CHECKPOINT_DRIFT"):
         asyncio.run(resume(batch, *pair, fake.transport))
     assert len(fake.requests) == 2
+
+
+def test_shared_bm25_concurrent_replies():
+    from contextlib import closing
+
+    _, res = example(protocol="Pooled", texts=[("A", "violet"), ("B", "amber")])
+
+    async def search(worker):
+        return await asyncio.gather(*(asyncio.to_thread(worker.call, dict(question=q, top_k=1))
+                                      for q in ("violet", "amber", "violet")))
+
+    with closing(ScopedBM25(res.index)) as worker:
+        rows = asyncio.run(search(worker))
+        ids = [row["ranking"][0][0] for row in rows]
+        assert [res.index.catalog[k].document_title for k in ids] == ["A", "B", "A"]
+    assert worker.channel.process.poll() is not None

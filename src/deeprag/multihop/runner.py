@@ -1,5 +1,6 @@
 """Single-writer E4/E5 execution. Model inputs and scoring references never share a context."""
 import json
+from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Callable
@@ -18,7 +19,7 @@ from .calls import Gateway, token_split
 from .ledger import Batch, Journal, checkpoints, export_records
 from .merge import merge
 from .profile import Trial, configuration
-from .retrieval import HopContext, HopTrace, Resources, retrieve_hop
+from .retrieval import HopContext, HopTrace, Resources, ScopedBM25, retrieve_hop
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,7 @@ class Execution:
     gateway: Gateway
     resources: Resources
     root: str
+    sparse: ScopedBM25
 
 
 def original(trial: Trial) -> QueryDecision:
@@ -108,7 +110,7 @@ async def run_two_hops(plan: Plan | None, ctx: Execution) -> dict:
                 raise DataError(decision.stop_reason)
             break
         trace = await retrieve_hop(decision, trial.scope,
-                                   HopContext(gateway, ctx.resources, step, previous))
+                                   HopContext(gateway, ctx.resources, step, previous, ctx.sparse))
         traces.append(trace)
         previous = digest(asdict(trace))
         if step == 1 and plan:
@@ -158,7 +160,7 @@ def usage(rows: list, traces: list[dict]) -> dict:
     return dict(candidates=sum(len(t["bm25"]) + len(t["dense"]) for t in traces),
                 logical_pairs=sum(len(t["pool"]) for t in traces),
                 channels=2 * len(traces),
-                native_searches=sum(3 for t in traces if t["dense"]),
+                native_searches=sum(t["work"]["native"] for t in traces),
                 cache_hits=len(rows) - len(dispatched),
                 retries=sum(r["state"] == "retry" for r in dispatched),
                 mock_attempts=len(dispatched), sent_requests=sum(
@@ -242,7 +244,8 @@ async def run(batch: Batch, trial: Trial, resources: Resources, transport: httpx
                 journal.node("plan", root, asdict(plan))
                 if not plan.receipt.settled:
                     raise DataError(plan.receipt.fault or "UNSETTLED")
-            result = await run_two_hops(plan, Execution(gateway, resources, root))
+            with closing(ScopedBM25(resources.index)) as sparse:
+                result = await run_two_hops(plan, Execution(gateway, resources, root, sparse))
             bundle = _finish(journal, result, root)
             journal.node("result", root, bundle.data)
             interrupt("before_seal")
