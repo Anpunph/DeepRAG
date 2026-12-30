@@ -12,7 +12,9 @@ DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文
 
 固定两跳专项对照也使用该入口。`comparison="e5_v2_natural"` 配对原 E5 与 E5-v2，Development 另支持 `"e5_v2_equal"`。两臂分别分配同额预算，`evaluate` 的 `paired` 差值为 v2−E5。仅第二跳回退原问时改变合榜，见[离线对照](docs/RESULTS.md#e5-v2-原问回退融合)。
 
-在无凭据环境运行。包含三臂评分的两项用例只需仓库外已核验的官方脚本，省略数据目录参数则跳过这两项。
+独立 Mixed 的[合成集](src/deeprag/data/mixed.py)和[路由评分](src/deeprag/evaluation/routing.py)可在 Windows 离线验证。已有 Python 3.12 开发环境中执行 `python -m pytest -q -p no:cacheprovider tests/phase4/test_routing.py`。在可信端调用 `inputs, references = mixed.synthetic()`，仅将 `inputs` 交给推理端。Linux 端用其构造 Mixed 试次，完成 Mock 实验后先调用 `bundle.verify()`，再用 `routing.evaluate(bundle.data, references)` [单列评分](docs/EVALUATION_PLAN.md#5-两套独立挑战集与可靠性)。
+
+以下为 Linux 集成用例。在无凭据环境运行。包含三臂评分的两项用例只需仓库外已核验的官方脚本，省略数据目录参数则跳过这两项。
 
 ```bash
 uv sync --locked --group dev
