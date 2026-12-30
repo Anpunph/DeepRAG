@@ -232,7 +232,7 @@ def test_compact_comparison_lookup(comparison, raw, rewrite, valid):
 
 def test_keyword_search_does_not_authorize_unverified_bridge():
     from deeprag.query import QueryContext, next_query, make_window
-    from deeprag.query.bridge import bridge_request, resolve
+    from deeprag.query.bridge import resolve
     from deeprag.retrieval.chunks import windows
 
     plan = compact_plan("Where was the mentor of Alice born?", "bridge", ["Alice"],
@@ -241,8 +241,7 @@ def test_keyword_search_does_not_authorize_unverified_bridge():
     ctx = QueryContext(plan, "local", "e5_natural")
     assert plan.valid and next_query(1, None, ctx).query == "Alice mentor"
     window = make_window(ctx, windows("Notes", ("Alice met Morgan.",)))
-    prefix = bridge_request(plan, window).prefix
-    data = dict(status="found", candidates=[dict(entity="Morgan", relation="mentor", refs=[prefix + "S1"])])
+    data = dict(status="found", candidates=[dict(entity="Morgan", relation="mentor", refs=["S1"])])
     result = resolve(plan, window, plan.receipt, data)
     assert not result.entity and result.reason == "UNSUPPORTED_ENTITY"
 

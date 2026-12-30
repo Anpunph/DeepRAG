@@ -44,7 +44,7 @@ Who is the writer of Blue Sky? / Blue Sky's writer; Where was {bridge} born? / {
 _BRIDGE = _SYSTEM + (
     "Extract the unique entity for the requested relation and subject. Copy the entity "
     "verbatim from a visible sentence or its title and the relation verbatim from the "
-    "request. Cite each supporting S number with the supplied prefix, e.g. prefix + S1. "
+    "request. Use only exact local sentence IDs in refs, e.g. [\"S1\", \"S2\"]. "
     "Judge the relationship from the cited evidence, not word overlap. Allow synonyms, "
     "inverse wording with the same meaning, and pronouns with a unique referent. "
     "Reject reversals, negation and mere co-occurrence. "
@@ -67,14 +67,14 @@ class BridgeRequest:
     target: str
     relation: str
     evidence: str
-    prefix: str
+    window_id: str
 
     def __post_init__(self) -> None:
-        fields = (self.target, self.relation, self.evidence, self.prefix)
+        fields = (self.target, self.relation, self.evidence, self.window_id)
         if (not all(type(x) is str for x in fields)
                 or not safe(self.target) or not safe(self.relation)
                 or len(self.target) > 1024 or len(self.relation) > 160
-                or len(self.evidence) > 1200 or not re.fullmatch(r"B[0-9a-f]{16}\.", self.prefix)):
+                or len(self.evidence) > 1200 or not re.fullmatch(r"[0-9a-f]{64}", self.window_id)):
             raise DataError("UNSAFE_BRIDGE_INPUT")
 
 
@@ -188,8 +188,10 @@ def prepare(request: PlanRequest | BridgeRequest, profiles: Profiles,
     """Pure request construction shared by dispatch and disconnected verification."""
     if type(request) is PlanRequest:
         task, prompt, schema = profiles.plan, _DECOMPOSE, _DECOMPOSITION
+        visible = asdict(request)
     elif type(request) is BridgeRequest:
         task, prompt, schema = profiles.bridge, _BRIDGE, _BRIDGE_SCHEMA
+        visible = dict(target=request.target, relation=request.relation, evidence=request.evidence)
     else:
         raise DataError("UNSAFE_REQUEST")
     wire_schema = _qwen_schema(schema)
@@ -197,7 +199,7 @@ def prepare(request: PlanRequest | BridgeRequest, profiles: Profiles,
         "model": model.model, "enable_thinking": model.enable_thinking, "stream": False,
         "max_completion_tokens": task.max_output_tokens,
         "messages": [{"role": "system", "content": prompt},
-                     {"role": "user", "content": canonical(asdict(request)).decode()}],
+                     {"role": "user", "content": canonical(visible).decode()}],
         "response_format": {"type": "json_schema", "json_schema": {
             "name": task.schema.replace("-", "_"), "strict": True, "schema": wire_schema}},
     }

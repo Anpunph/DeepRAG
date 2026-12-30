@@ -128,7 +128,7 @@ def _verify_binding(context: QueryContext, binding: BindingResult) -> None:
                 or any(s not in window.sources for s in binding.sources)):
             raise DataError("INVALID_BINDING")
         candidate = {"entity": binding.entity, "relation": binding.relation,
-                     "refs": [request.prefix + s.ref for s in binding.sources]}
+                     "refs": [s.ref for s in binding.sources]}
         if binding != resolve(plan, window, binding.receipt,
                               {"status": "found", "candidates": [candidate]}):
             raise DataError("INVALID_BINDING")
