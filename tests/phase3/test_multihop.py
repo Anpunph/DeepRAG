@@ -152,7 +152,7 @@ def test_flow(kind, protocol, tmp_path, monkeypatch):
     assert len(fake.requests) == (7 if kind == "bridge" else 6)
     path = tmp_path / "run.json"
     output.save(path)
-    monkeypatch.setattr(Exact, "search", pytest.fail)
+    monkeypatch.setattr(DenseIndex, "search", pytest.fail)
     monkeypatch.setattr(httpx.MockTransport, "handle_async_request", pytest.fail)
     assert replay(Bundle.load(path, output.checksum)) == saved
     path.write_text("{}")

@@ -145,6 +145,10 @@ class Gateway:
         limit, bound, output = chat_limit(task, body)
         return await self.exchange(task, task, parent, body, limit, bound, output)
 
+    async def plan(self, root):
+        from deeprag.query import Planner
+        return await Planner(self.mock("plan", root)).plan(self.journal.trial.item.question)
+
     async def bind(self, plan, window, dependency):
         from deeprag.query import Planner
         return await Planner(self.mock("bridge", dependency)).bind(plan, window)

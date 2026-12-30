@@ -12,13 +12,13 @@ from deeprag.data.contracts import DataError, canonical, digest, write_json
 from deeprag.experiments.ledger import exclusive, read_json
 from deeprag.generation import offline, qwen
 from deeprag.generation.budget import usage_of
-from deeprag.query import Planner, QueryContext, fingerprint, make_window, next_query
-from deeprag.query.contracts import Plan, QueryDecision
+from deeprag.query import QueryContext, fingerprint, make_window, next_query
+from deeprag.query.contracts import BindingResult, Plan, QueryDecision, Window
 
 from .calls import Gateway, token_split
 from .ledger import Batch, Journal, checkpoints, export_records
 from .merge import merge
-from .profile import Trial, configuration
+from .profile import ADAPTIVE, Trial, configuration
 from .retrieval import HopContext, HopTrace, Resources, ScopedBM25, retrieve_hop
 
 
@@ -84,10 +84,45 @@ def prediction(trial: Trial, packed: offline.Packed, response: dict | None) -> d
     return asdict(offline.parse(trial.item.sample_id, result, packed.request.allowed))
 
 
+async def bind_bridge(gateway: Gateway, context: QueryContext, trace: HopTrace,
+                      previous: str) -> tuple[Window, BindingResult, str]:
+    window = make_window(context, trace.top())
+    dependency = digest([previous, window.identity])
+    gateway.journal.begin("bridge", dependency)
+    binding = await gateway.bind(context.plan, window, dependency)
+    if gateway.failure:
+        raise DataError(gateway.failure)
+    gateway.journal.node("bridge", dependency, asdict(binding))
+    return window, binding, digest([dependency, asdict(binding)])
+
+
+def pack_traces(journal: Journal, traces: list[HopTrace], parent: str) -> tuple[dict, offline.Packed]:
+    journal.begin("merge", parent)
+    ranking, packed = delivery(journal.trial, traces)
+    journal.node("merge", parent, ranking)
+    journal.node("pack", digest(ranking), asdict(packed))
+    return ranking, packed
+
+
+async def answer(gateway: Gateway, packed: offline.Packed, parent: str) -> dict:
+    journal = gateway.journal
+    trial = journal.trial
+    payload = response = None
+    if packed.mapping and trial.arm != "e5_raw":
+        payload = qwen.build_request(packed.request, SETTINGS)
+        journal.begin("answer", digest([asdict(packed), payload]))
+        response = await gateway.chat("answer", digest([parent, asdict(packed)]), canonical(payload))
+    pred = prediction(trial, packed, response)
+    journal.node("answer", digest([asdict(packed), payload]), pred)
+    return dict(prediction=pred, answer_request=digest(payload), response=response)
+
+
 async def run_two_hops(plan: Plan | None, ctx: Execution) -> dict:
     gateway = ctx.gateway
     journal = gateway.journal
     trial = journal.trial
+    if trial.arm in ADAPTIVE:
+        raise DataError("INVALID_ARM")
     if trial.hops == 2:
         if (not plan or plan.question != trial.item.question
                 or digest(journal.node("plan", ctx.root)) != plan.identity):
@@ -116,29 +151,12 @@ async def run_two_hops(plan: Plan | None, ctx: Execution) -> dict:
         if step == 1 and plan:
             if plan.kind == "bridge" and not plan.error:
                 # The first query must still be admissible when its window is created.
-                window = make_window(context, trace.top())
-                dependency = digest([previous, window.identity])
-                journal.begin("bridge", dependency)
-                binding = await gateway.bind(plan, window, dependency)
-                if gateway.failure:
-                    raise DataError(gateway.failure)
-                journal.node("bridge", dependency, asdict(binding))
-                previous = digest([dependency, asdict(binding)])
+                window, binding, previous = await bind_bridge(gateway, context, trace, previous)
             context = replace(context, visited=(decision.query,), window=window)
 
     parent = digest([previous, decisions])
-    journal.begin("merge", parent)
-    ranking, packed = delivery(trial, traces)
-    journal.node("merge", parent, ranking)
-    journal.node("pack", digest(ranking), asdict(packed))
-    payload = None
-    response = None
-    if packed.mapping and trial.arm != "e5_raw":
-        payload = qwen.build_request(packed.request, SETTINGS)
-        journal.begin("answer", digest([asdict(packed), payload]))
-        response = await gateway.chat("answer", digest([parent, asdict(packed)]), canonical(payload))
-    pred = prediction(trial, packed, response)
-    journal.node("answer", digest([asdict(packed), payload]), pred)
+    ranking, packed = pack_traces(journal, traces, parent)
+    output = await answer(gateway, packed, parent)
     return dict(trial=asdict(trial), plan=asdict(plan) if plan else None,
                 planned=trial.hops, entered=len(traces), completed=len(traces),
                 depth=plan.depth if plan else 1,
@@ -147,8 +165,7 @@ async def run_two_hops(plan: Plan | None, ctx: Execution) -> dict:
                 plan_valid=plan.valid if plan else None, decisions=decisions,
                 stop=decisions[-1]["stop_reason"], window=asdict(window) if window else None,
                 binding=asdict(binding) if binding else None, traces=[asdict(t) for t in traces],
-                ranking=ranking, packed=asdict(packed), prediction=pred,
-                answer_request=digest(payload), response=response)
+                ranking=ranking, packed=asdict(packed), **output)
 
 
 def usage(rows: list, traces: list[dict]) -> dict:
@@ -238,7 +255,7 @@ async def run(batch: Batch, trial: Trial, resources: Resources, transport: httpx
             plan = None
             if trial.hops == 2:
                 journal.begin("plan", root)
-                plan = await Planner(gateway.mock("plan", root)).plan(trial.item.question)
+                plan = await gateway.plan(root)
                 if gateway.failure:
                     raise DataError(gateway.failure)
                 journal.node("plan", root, asdict(plan))

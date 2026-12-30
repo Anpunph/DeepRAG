@@ -7,6 +7,7 @@ from statistics import fmean
 from deeprag.data.contracts import DataError
 from deeprag.generation.budget import UNITS
 from deeprag.multihop.experiment import schedule
+from deeprag.multihop.profile import ADAPTIVE
 from deeprag.multihop.runner import Bundle
 from deeprag.retrieval.chunks import Chunk
 
@@ -84,6 +85,11 @@ def _arm(rows, references, scorer, raw):
         if result and (result["trial"] != row["trial"] or
                        (not raw and result["prediction"]["sample_id"] != key)):
             raise DataError("WRONG_SAMPLE")
+        if result and row["trial"]["arm"] in ADAPTIVE:
+            limit = {"single": 1, "multi": 2}.get(result.get("route"))
+            if (not limit or result["planned"] != limit or not result.get("stop")
+                    or not 1 <= len(result["traces"]) == result["completed"] <= limit):
+                raise DataError("INVALID_ROUTE")
         catalogs[key] = {k: Chunk.parse(c) for t in result.get("traces", [])
                          for k, c in t["chunks"].items()}
         if result and not raw:
@@ -91,12 +97,14 @@ def _arm(rows, references, scorer, raw):
             predictions.append(result["prediction"])
         details.append(dict(sample_id=key, **evidence(result, catalogs[key], ref),
                             failure=row["error"], stop=result.get("stop"),
+                            route=result.get("route"), route_reason=result.get("route_reason"),
                             candidates=row["candidates"], logical_pairs=row["logical_pairs"],
                             seconds=row["seconds"], costs=row["costs"],
                             plan_valid=result.get("plan_valid"), completed=result.get("completed", 0),
                             binding=(result.get("binding") or {}).get("status"),
-                            fallback=any(d["source"] == "original" for d in
-                                         result.get("decisions", []) if result.get("plan"))))
+                            fallback=result.get("route_reason") != "SINGLE_TARGET" and any(
+                                d["source"] == "original" for d in result.get("decisions", [])
+                                if result.get("plan"))))
     original = None
     if not raw:
         exported, gold, citations = hotpot.export(references, predictions, maps, catalogs)
@@ -120,7 +128,7 @@ def _arm(rows, references, scorer, raw):
                 logical_pairs=sum(x["logical_pairs"] for x in rows),
                 candidates=sum(x["candidates"] for x in rows),
                 plan_valid_rate=ratio(sum(x["plan_valid"] is True for x in details),
-                                      len(rows) if rows[0]["trial"]["arm"].startswith("e5") else 0),
+                                      len(rows) if rows[0]["trial"]["arm"].startswith(("e5", "e6")) else 0),
                 bridge_fill_rate=ratio(sum(x["binding"] == "found" and x["plan_valid"] is True
                                            for x in details),
                                       sum((r["result"] or {}).get("plan_valid") is True
@@ -131,6 +139,24 @@ def _arm(rows, references, scorer, raw):
                 mean={k: fmean(x["metrics"][k] for x in details) for k in details[0]["metrics"]})
 
 
+def _compare(arms, left, right):
+    a, b = [[x["metrics"] for x in arms[name]["rows"]] for name in (left, right)]
+    report = dict(paired=paired_means(a, b))
+    rates = {}
+    for label, condition, target in [
+            ("retrieval_recovery", lambda x: not x["cer10"], lambda y: y["cer10"]),
+            ("packing_recovery", lambda x: x["cer10"] and not x["packed"], lambda y: y["packed"]),
+            ("degradation", lambda x: x["packed"], lambda y: not y["packed"])]:
+        values = [target(y) for x, y in zip(a, b, strict=True) if condition(x)]
+        rates[label] = dict(count=sum(values), n=len(values), rate=ratio(sum(values), len(values)))
+    report["conditional"] = rates
+    ranks = [y["latest_rank"] - x["latest_rank"]
+             for x, y in zip(arms[left]["rows"], arms[right]["rows"], strict=True)
+             if x["latest_rank"] is not None and y["latest_rank"] is not None]
+    report["rank_change"] = dict(n=len(ranks), mean=fmean(ranks) if ranks else None)
+    return report
+
+
 def evaluate(bundle: Bundle, references: list[dict], scorer: Path) -> dict:
     bundle.verify()
     data = bundle.data
@@ -139,6 +165,8 @@ def evaluate(bundle: Bundle, references: list[dict], scorer: Path) -> dict:
         raise DataError("INCOMPLETE_COHORT")
     first = data["samples"][0]["trial"]["scope"]
     names = schedule(first["split"], first["protocol"], data["comparison"])
+    if first["protocol"] == "Mixed" or len(names) < 2:
+        raise DataError("HOTPOT_PAIRS_REQUIRED")
     groups = {name: {} for name in names}
     subjects = {}
     for sample in data["samples"]:
@@ -154,21 +182,11 @@ def evaluate(bundle: Bundle, references: list[dict], scorer: Path) -> dict:
         raise DataError("INCOMPLETE_COHORT")
     arms = {name: _arm([group[k] for k in ids], references, scorer, name == "e5_raw")
             for name, group in groups.items()}
-    a, b = [[x["metrics"] for x in arms[name]["rows"]] for name in names[:2]]
     report = dict(run=data["run"], mode=data["mode"], protocol=first["protocol"],
-                  split=first["split"], arms=arms, paired=paired_means(a, b))
-    rates = {}
-    for label, condition, target in [
-            ("retrieval_recovery", lambda x: not x["cer10"], lambda y: y["cer10"]),
-            ("packing_recovery", lambda x: x["cer10"] and not x["packed"], lambda y: y["packed"]),
-            ("degradation", lambda x: x["packed"], lambda y: not y["packed"])]:
-        values = [target(y) for x, y in zip(a, b, strict=True) if condition(x)]
-        rates[label] = dict(count=sum(values), n=len(values), rate=ratio(sum(values), len(values)))
-    report["conditional"] = rates
-    ranks = [y["latest_rank"] - x["latest_rank"]
-             for x, y in zip(arms[names[0]]["rows"], arms[names[1]]["rows"], strict=True)
-             if x["latest_rank"] is not None and y["latest_rank"] is not None]
-    report["rank_change"] = dict(n=len(ranks), mean=fmean(ranks) if ranks else None)
+                  split=first["split"], arms=arms, **_compare(arms, *names[:2]))
+    if names[-1] in ADAPTIVE:
+        report["e6_minus_e4"] = _compare(arms, names[0], names[2])
+        report["e6_minus_e5"] = _compare(arms, names[1], names[2])
     if "e5_raw" in arms:
         for sid, sample in groups["e5_raw"].items():
             raw_result = sample["result"]
@@ -176,6 +194,7 @@ def evaluate(bundle: Bundle, references: list[dict], scorer: Path) -> dict:
             if raw_result and (raw_result["prediction"] is not None or
                                parent and raw_result["plan"] != parent["plan"]):
                 raise DataError("ABLATION_DRIFT")
+        b = [x["metrics"] for x in arms["e5_natural"]["rows"]]
         raw = [x["metrics"] for x in arms["e5_raw"]["rows"]]
         report["raw_minus_e5"] = paired_means([{k: x[k] for k in raw[0]} for x in b], raw)
     return report

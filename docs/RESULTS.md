@@ -548,3 +548,19 @@ Phase 4 可检验首轮候选重合度、两侧比较实体覆盖、桥接可定
 修正后在 Milvus 客户端实测每条查询调用一次，返回 51 项，未触发扩召。仅重评分原生候选。四条查询的 Dense、BM25 和 RRF 候选 ID、顺序与分数逐项匹配基线及历史记录。截断并列扩召另用合成案例验证。等价性仅在这些样本上核实，后续 E4/E5/E6 对照须统一检索路径和数值环境。
 
 仅测本地检索，排除资产加载、索引验收、版本摘要准备、进程退出、模型和重排。复用期间单个进程常驻约 39 MiB，未测整机峰值。样本量小，不能据此推算端到端速度或问答收益。
+
+## Phase 4 E6 离线验收
+
+基线 `0f023df`。在禁止网络的 pytest 环境运行 LangGraph 1.3.6、现有 BM25 子进程、内存 Exact、融合与装箱。规划、桥接、查询向量、重排、回答均通过显式 HTTPX MockTransport 模拟，Direct 为本地转换。三臂评分只用合成参考与仓库外官方脚本。真实模型调用 0，未重建索引、未运行正式实验。
+
+| 场景 | 首选路线与状态变化 | 实际查询（按派发顺序） | 轮数与停止原因 |
+|---|---|---|---|
+| Mixed 输入 `Uppercase: Deep Rag` | direct，输出 `DEEP RAG` | 无 | 0 · DIRECT |
+| Simple | single，原问完成 | Did Lake Vela not exceed 45 km before 1998? | 1 · PLAN_COMPLETE |
+| Bridge | multi，首轮 S1 定位 Iris Vale，待执行 [1,2] → [2] → [] | The author of Glass Harbor → Which city is Iris Vale's birthplace? | 2 · ROUND_LIMIT |
+| Bridge 无依据 | multi，抽取 missing，保留 [1,2] | The author of Glass Harbor | 1 · NO_PROGRESS |
+| Bridge 重复 | multi，填槽后仅大小写和空白不同，拦截候选 | Iris Vale author of Glass Harbor | 1 · DUPLICATE_QUERY |
+| Comparison 缺一侧 | multi，首窗仅见 Mount Ember，待执行 [2]，独立查另一侧，深度 1 | Mount Ember height in meters 1990 → Mount Jade height in meters 1990 | 2 · ROUND_LIMIT |
+| Comparison 双侧可见 | multi，已见两标题，[1,2] → [] | Was Mount Ember the higher mountain in 1990 (height in meters)? | 1 · PLAN_COMPLETE |
+
+[Phase 4 用例](../tests/phase4/test_adaptive.py) 21 项通过，核对实际 HTTP 输入、可见窗口、两轮上限、错误与用量不明冻结、预算、准入、续跑及三臂独立预测。另有 33 项直接相关的 Phase 3 检查通过，其中两项回放检查修正了已移除的 Exact.search 拦截点，改为禁止调用 DenseIndex.search 后复验通过。沿用未改动的原句映射、查询约束和历史检索实验结论。上述轨迹只验证控制逻辑，标题覆盖无法保证属性出现或答案正确，质量、费用和错路由率待真实对照。

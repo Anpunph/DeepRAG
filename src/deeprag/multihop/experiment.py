@@ -1,4 +1,4 @@
-"""P3-06. Trusted Python entry point. No gold or credential objects in the cohort."""
+"""Trusted Python entry point. No gold or credential objects in the cohort."""
 import asyncio
 import json
 import os
@@ -25,7 +25,7 @@ from deeprag.retrieval.lite import Lite
 
 from .calls import Gateway
 from .ledger import Batch, Budget, Journal
-from .profile import PATHS, Profile, Trial, configuration, profile, scope_for
+from .profile import ADAPTIVE, PATHS, Profile, Trial, configuration, profile, scope_for
 from .retrieval import Resources, ScopedBM25
 from .runner import Bundle, Execution, run_two_hops
 
@@ -39,8 +39,17 @@ def live_profile(encoder: str, scorer: str) -> Profile:
 
 
 def schedule(split: str, protocol: str, comparison: str) -> tuple[str, ...]:
-    if split not in ("Smoke", "Development") or protocol not in ("Distractor", "Pooled"):
+    mixed = (split, protocol) == ("Mixed", "Mixed")
+    if not mixed and (split not in ("Smoke", "Development") or protocol not in ("Distractor", "Pooled")):
         raise DataError("WRONG_SCOPE")
+    if comparison == "e6":
+        return ("e6_natural",)
+    if comparison == "adaptive_natural":
+        return ("e4_natural", "e5_natural", "e6_natural")
+    if comparison == "adaptive_equal" and split == "Development":
+        return ("e4_equal", "e5_equal", "e6_equal")
+    if mixed:
+        raise DataError("INVALID_COMPARISON")
     if comparison == "equal" and split == "Development":
         return ("e4_equal", "e5_equal")
     if comparison != "natural":
@@ -72,8 +81,12 @@ def preflight(run_id: str, cases: list[tuple[Trial, Resources]], ids: list[str],
         raise DataError("INCOMPLETE_COHORT")
     scope = cases[0][0].scope
     arms = schedule(scope.split, scope.protocol, comparison)
+    if any(a in ADAPTIVE and a not in budget.arms for a in arms):
+        raise DataError("INVALID_BUDGET")
     p = deployment or replace(profile(), version="p306-mock-v1")
     if deployment is not None:
+        if scope.protocol == "Mixed" or comparison == "e6":
+            raise DataError("MOCK_REQUIRED")
         if (p != live_profile(p.embedding_revision, p.rerank_revision)
                 or len(ids) != {"Smoke": 20, "Development": 100}[scope.split]):
             raise DataError("LIVE_COHORT")
@@ -92,8 +105,12 @@ def preflight(run_id: str, cases: list[tuple[Trial, Resources]], ids: list[str],
                            or resources.backend.build or resources.index.name not in resources.backend.ready):
             raise DataError("LIVE_ASSETS")
         base.validate(resources.index, p)
-        order = arms[:2][::-1] if i % 2 else arms[:2]
-        jobs.extend((replace(base, arm=arm), resources) for arm in order + arms[2:])
+        if arms[-1] in ADAPTIVE:
+            offset = i % len(arms)
+            order = arms[offset:] + arms[:offset]
+        else:
+            order = (arms[:2][::-1] if i % 2 else arms[:2]) + arms[2:]
+        jobs.extend((replace(base, arm=arm), resources) for arm in order)
     binding = digest([run_id, asdict(p), configuration(), asdict(budget),
                       [asdict(t) for t, _ in jobs]])
     return binding, p, jobs
@@ -279,16 +296,21 @@ async def _sample(batch, trial, resources, client, mock, natural, sparse):
         start = time.monotonic()
         result = error = plan = None
         try:
-            if trial.arm == "e5_raw":
-                if natural is None:
-                    raise DataError("MISSING_PARENT_PLAN")
-                plan = natural
-            elif trial.hops == 2:
-                journal.begin("plan", root)
-                plan = await gateway.plan(root)
-            if plan:
-                journal.node("plan", root, asdict(plan))
-            result = await run_two_hops(plan, Execution(gateway, resources, root, sparse))
+            ctx = Execution(gateway, resources, root, sparse)
+            if trial.arm in ADAPTIVE:
+                from .adaptive import run_adaptive
+                result = await run_adaptive(ctx)
+            else:
+                if trial.arm == "e5_raw":
+                    if natural is None:
+                        raise DataError("MISSING_PARENT_PLAN")
+                    plan = natural
+                elif trial.hops == 2:
+                    journal.begin("plan", root)
+                    plan = await gateway.plan(root)
+                if plan:
+                    journal.node("plan", root, asdict(plan))
+                result = await run_two_hops(plan, ctx)
         except DataError as exc:
             if (exc.code.startswith("BUDGET_") or exc.code in BLOCKING or exc.code in {
                     "FROZEN", "UNKNOWN_USAGE", "DISPATCH_STOPPED", "DEADLINE",
