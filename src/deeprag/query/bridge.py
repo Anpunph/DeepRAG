@@ -4,7 +4,7 @@ import re
 from collections.abc import Sequence
 
 from deeprag.config import SETTINGS
-from deeprag.data.contracts import DataError, digest
+from deeprag.data.contracts import DataError
 from deeprag.generation.offline import QuestionInput, pack
 from deeprag.retrieval.chunks import Chunk
 
@@ -73,9 +73,7 @@ def bridge_request(plan: Plan, window: Window) -> BridgeRequest:
         lines.append(f"[{source.ref}] {source.text}\n")
     if "".join(lines) != window.context or len(window.context) > SETTINGS.context.budget:
         raise DataError("WRONG_WINDOW")
-    # Include the namespace outside the original 1,200-codepoint evidence rendering.
-    prefix = "B" + digest(["bridge-refs", window.identity])[:16] + "."
-    return BridgeRequest(window.query, plan.relation, window.context, prefix)
+    return BridgeRequest(window.query, plan.relation, window.context, window.identity)
 
 
 def _supports(source: Source, entity: str, known: str, relation: str, role: str | None) -> bool:
@@ -90,8 +88,17 @@ def _supports(source: Source, entity: str, known: str, relation: str, role: str 
     if before.endswith((" and ", " or ")) or after.startswith((" and ", " or ")):
         return False
     if not contains(text, subject):
-        if title != subject or not re.match(r"^(he|she|it|his|her|its|their|they)\b", text):
-            return False
+        if title == subject:
+            if not re.match(r"^(he|she|it|his|her|its|their|they)\b", text):
+                return False
+        else:
+            # "Name (qualifier)" identifies "Name qualifier" only with an explicit subject.
+            stem, _, qualifier = title.partition(" (")
+            if (not stem or not qualifier.endswith(")") or not qualifier[:-1].isalnum()
+                    or subject != f"{stem} {qualifier[:-1]}" or stem == name
+                    or not text.startswith((stem + " is ", stem + " was "))):
+                return False
+            known = stem
         if re.search(r"\b(?:and|or) (?:he|she|they)\b", text):
             return False
     observed = bridge_role(text, known, relation)
@@ -139,7 +146,7 @@ def resolve(plan: Plan, window: Window, receipt: Receipt, data: dict) -> Binding
     query_role = bridge_role(window.query, known, request.relation)
     if role and query_role and query_role != role:
         return reject("REVERSED_ROLE")
-    by_ref = {request.prefix + s.ref: s for s in window.sources}
+    by_ref = {s.ref: s for s in window.sources}
     linked = {}
     for item in candidates:
         entity = item["entity"]
