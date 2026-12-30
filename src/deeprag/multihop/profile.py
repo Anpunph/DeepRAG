@@ -15,6 +15,7 @@ from deeprag.retrieval.chunks import Chunk, valid_id
 from deeprag.retrieval.dense import BACKEND, DenseIndex, matrix, sha
 
 ARMS = ("e4_natural", "e5_natural", "e4_equal", "e5_equal")
+E5_V2 = ("e5_v2_natural", "e5_v2_equal")
 ADAPTIVE = ("e6_natural", "e6_equal")
 SERVICES = {"plan": "llm", "bridge": "llm", "answer": "llm",
             "embed": "embedding", "rerank": "reranker"}
@@ -49,13 +50,14 @@ class Profile:
         return self.e5_natural
 
     def accepts(self, arm: str) -> bool:
-        return arm in ARMS or (self.version.startswith("p306-") and arm in (*ADAPTIVE, "e5_raw"))
+        return arm in ARMS or (self.version.startswith("p306-")
+                               and arm in (*ADAPTIVE, *E5_V2, "e5_raw"))
 
     def depth(self, arm: str) -> int:
         if not self.accepts(arm):
             raise DataError("INVALID_ARM")
-        # Reserve both E6 rounds up front, even if the graph exits early.
-        return getattr(self, arm.replace("e6_", "e5_"))
+        # All two-hop variants reserve the same depth, even on early exit.
+        return getattr(self, arm.replace("e6_", "e5_").replace("e5_v2_", "e5_"))
 
     def strategy(self, arm: str) -> HybridPlan:
         depth = self.depth(arm)

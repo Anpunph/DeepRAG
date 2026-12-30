@@ -1,4 +1,4 @@
-"""Interleave parent ranks. A later occurrence adds provenance, never a score."""
+"""Merge within-hop ranks without comparing scores across queries."""
 from dataclasses import dataclass
 from itertools import zip_longest
 
@@ -42,23 +42,40 @@ def _parents(traces: list[HopTrace]) -> tuple[dict, dict]:
     return origins, catalog
 
 
-def validate_merge(traces: list[HopTrace], result: Ranking) -> None:
+def validate_merge(traces: list[HopTrace], result: Ranking, *,
+                   original_fallback: bool = False) -> None:
     origins, catalog = _parents(traces)
     if (result.parents != tuple(t.ranking_id for t in traces)
             or result.origins != origins or result.catalog != catalog
             or result.cumulative != tuple(origins) or set(result.order) != set(origins)
             or len(result.order) != len(origins)):
         raise DataError("MERGE_MEMBERSHIP")
-    first = {cid: min((s["rank"], s["hop"], cid) for s in sources)
-             for cid, sources in origins.items()}
-    if tuple(sorted(first, key=first.get)) != result.order:
+    if original_fallback and (len(traces) != 2 or traces[1].decision.get("source") != "original"):
+        raise DataError("INVALID_FALLBACK")
+
+    def priority(cid: str) -> tuple[int, int]:
+        sources = origins[cid]
+        if original_fallback:
+            # Last occurrence is the full-question rank, or the only rank for a unique hit.
+            return sources[-1]["rank"], -sources[-1]["hop"]
+        return min((s["rank"], s["hop"]) for s in sources)
+
+    if tuple(sorted(origins, key=priority)) != result.order:
         raise DataError("MERGE_ORDER")
 
 
-def merge(traces: list[HopTrace]) -> Ranking:
+def merge(traces: list[HopTrace], *, original_fallback: bool = False) -> Ranking:
     origins, catalog = _parents(traces)
-    rounds = zip_longest(*(t.reranked for t in traces))
+    if original_fallback and len(traces) == 2:
+        # Keep the original question's order for shared hits. Do not compress the
+        # first list: a unique hit at rank 20 must not become a rank-one hit.
+        first, original = traces
+        full_ids = {cid for cid, _ in original.reranked}
+        exclusive = (row if row[0] not in full_ids else None for row in first.reranked)
+        rounds = zip_longest(original.reranked, exclusive)
+    else:
+        rounds = zip_longest(*(t.reranked for t in traces))
     order = tuple(dict.fromkeys(row[0] for group in rounds for row in group if row is not None))
     result = Ranking(tuple(origins), order, origins, catalog, tuple(t.ranking_id for t in traces))
-    validate_merge(traces, result)
+    validate_merge(traces, result, original_fallback=original_fallback)
     return result

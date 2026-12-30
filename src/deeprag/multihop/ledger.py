@@ -13,7 +13,7 @@ from deeprag.data.contracts import DataError, canonical, digest, outside_repo
 from deeprag.experiments.ledger import exclusive
 from deeprag.generation.budget import BLOCKING
 
-from .profile import ADAPTIVE, ARMS, PATHS, SERVICES, Profile, Trial, configuration, profile
+from .profile import ADAPTIVE, ARMS, E5_V2, PATHS, SERVICES, Profile, Trial, configuration, profile
 
 # Run identity lives here, independently of any export destination.
 REGISTRY = B03_ROOT / "runs" / "p303-mock-v1"
@@ -36,7 +36,7 @@ class Cap:
 
 def quota(arm: str, service: str) -> Cap:
     # Equal-budget arms receive identical limits. Stage gates still forbid borrowing.
-    pairs = 200 if arm in ("e5_natural", "e5_raw", "e6_natural") else 100
+    pairs = 200 if arm in ("e5_natural", "e5_raw", "e6_natural", "e5_v2_natural") else 100
     return {"llm": Cap(6, 23612, 0, 248404000),
             "embedding": Cap(4, 596, 0, 0),
             "reranker": Cap(4, 512 * pairs, pairs, 0),
@@ -54,12 +54,13 @@ class Budget:
     def synthetic(cls, count: int, seconds: int = 300) -> "Budget":
         return cls(quota("e5_natural", "all").times(count),
                    {s: quota("e5_natural", s).times(count) for s in PATHS},
-                   {a: quota(a, "all").times(count) for a in (*ARMS, *ADAPTIVE)}, seconds)
+                   {a: quota(a, "all").times(count) for a in (*ARMS, *ADAPTIVE, *E5_V2)},
+                   seconds)
 
     def validate(self) -> None:
         if (type(self.seconds) is not int or self.seconds <= 0
                 or self.services.keys() != PATHS.keys()
-                or not set(ARMS) <= self.arms.keys() <= set(ARMS + ADAPTIVE)
+                or not set(ARMS) <= self.arms.keys() <= set(ARMS + ADAPTIVE + E5_V2)
                 or any(type(c) is not Cap for c in
                        [self.total, *self.services.values(), *self.arms.values()])):
             raise DataError("INVALID_BUDGET")
@@ -166,7 +167,7 @@ class Batch:
         members, scopes, questions = {}, {}, {}
         for trial, index in entries:
             trial.validate(index, p)
-            if trial.arm in ADAPTIVE and trial.arm not in budget.arms:
+            if trial.arm in (*ADAPTIVE, *E5_V2) and trial.arm not in budget.arms:
                 raise DataError("INVALID_BUDGET")
             scope = trial.scope
             group = scope.split, scope.protocol, scope.owner

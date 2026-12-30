@@ -337,3 +337,50 @@ def test_resume_across_sample_journals(monkeypatch):
         assert len(fake.requests) == 1
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("mode,depth", [("natural", 50), ("equal", 25)])
+def test_e5_v2_fallback_pair(mode, depth, real_root):
+    from deeprag.evaluation.multihop import evaluate
+    from test_planning import envelope
+
+    def missing(path, body, n):
+        if path == "completions" and body["response_format"]["json_schema"]["name"] == "bridge_v1":
+            return envelope({"status": "missing", "candidates": []})
+
+    arm = "e5_v2_" + mode
+    args = inputs("Development", "Pooled", arm)
+    fake = Fake(fail=missing)
+    batch = asyncio.run(experiment(*args, mock=fake.transport))
+    base, variant = batch.data["samples"]
+    assert not base["error"] and not variant["error"]
+    assert base["trial"]["arm"] == "e5_" + mode and variant["trial"]["arm"] == arm
+    assert args[-1].arms[arm] == args[-1].arms["e5_" + mode]
+    old, new = base["result"], variant["result"]
+    assert old["completed"] == new["completed"] == 2
+    assert [h["depth"] for h in new["traces"]] == [depth, depth]
+    assert [h["query"] for h in old["traces"]] == [h["query"] for h in new["traces"]]
+    assert new["traces"][1]["query"] == variant["trial"]["item"]["question"]
+    assert new["decisions"][1]["source"] == "original"
+    assert new["ranking"]["order"] == [k for k, _ in new["traces"][1]["reranked"]]
+    assert old["ranking"]["order"] != new["ranking"]["order"]
+    assert [p for p, _ in fake.requests].count("rerank") == 4
+    assert [p for p, _ in fake.requests].count("embeddings") == 4
+    assert [p for p, _ in fake.requests].count("completions") == 6
+    report = evaluate(batch, [gold("bridge")], real_root / "upstream/hotpot")
+    assert report["paired"]["n"] == 1 and report["arms"][arm]["official"]
+    fake.requests.clear()
+    assert asyncio.run(experiment(*args, mock=fake.transport)) == batch
+    assert not fake.requests
+
+
+def test_e5_v2_bound_bridge_unchanged_and_requires_own_budget():
+    args = inputs("Development", "Distractor", "e5_v2_natural")
+    base, variant = asyncio.run(experiment(*args, mock=Fake().transport)).data["samples"]
+    a, b = base["result"], variant["result"]
+    assert a["executed_depth"] == b["executed_depth"] == 2
+    assert a["ranking"]["order"] == b["ranking"]["order"]
+    assert a["packed"] == b["packed"]
+    del args[-1].arms["e5_v2_natural"]
+    with pytest.raises(DataError, match="INVALID_BUDGET"):
+        preflight(*args)

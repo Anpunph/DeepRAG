@@ -18,7 +18,7 @@ from deeprag.query.contracts import BindingResult, Plan, QueryDecision, Window
 from .calls import Gateway, token_split
 from .ledger import Batch, Journal, checkpoints, export_records
 from .merge import merge
-from .profile import ADAPTIVE, Trial, configuration
+from .profile import ADAPTIVE, E5_V2, Trial, configuration
 from .retrieval import HopContext, HopTrace, Resources, ScopedBM25, retrieve_hop
 
 
@@ -64,7 +64,10 @@ def original(trial: Trial) -> QueryDecision:
 
 
 def delivery(trial: Trial, traces: list[HopTrace]) -> tuple[dict, offline.Packed]:
-    ranking = merge(traces)
+    fallback = (trial.arm in E5_V2 and len(traces) == 2
+                and traces[1].decision.get("source") == "original"
+                and traces[1].query == trial.item.question)
+    ranking = merge(traces, original_fallback=fallback)
     leaders = tuple(t.reranked[0][0] for t in traces if t.reranked)
 
     def fits(request: offline.GenerationRequest) -> bool:

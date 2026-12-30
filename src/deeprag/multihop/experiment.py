@@ -25,7 +25,7 @@ from deeprag.retrieval.lite import Lite
 
 from .calls import Gateway
 from .ledger import Batch, Budget, Journal
-from .profile import ADAPTIVE, PATHS, Profile, Trial, configuration, profile, scope_for
+from .profile import ADAPTIVE, E5_V2, PATHS, Profile, Trial, configuration, profile, scope_for
 from .retrieval import Resources, ScopedBM25
 from .runner import Bundle, Execution, run_two_hops
 
@@ -50,6 +50,8 @@ def schedule(split: str, protocol: str, comparison: str) -> tuple[str, ...]:
         return ("e4_equal", "e5_equal", "e6_equal")
     if mixed:
         raise DataError("INVALID_COMPARISON")
+    if comparison in E5_V2 and (comparison == "e5_v2_natural" or split == "Development"):
+        return (comparison.replace("e5_v2_", "e5_"), comparison)
     if comparison == "equal" and split == "Development":
         return ("e4_equal", "e5_equal")
     if comparison != "natural":
@@ -81,7 +83,7 @@ def preflight(run_id: str, cases: list[tuple[Trial, Resources]], ids: list[str],
         raise DataError("INCOMPLETE_COHORT")
     scope = cases[0][0].scope
     arms = schedule(scope.split, scope.protocol, comparison)
-    if any(a in ADAPTIVE and a not in budget.arms for a in arms):
+    if any(a in (*ADAPTIVE, *E5_V2) and a not in budget.arms for a in arms):
         raise DataError("INVALID_BUDGET")
     p = deployment or replace(profile(), version="p306-mock-v1")
     if deployment is not None:
