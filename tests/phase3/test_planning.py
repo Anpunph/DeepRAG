@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from deeprag.config import CONFIGS, SETTINGS
-from deeprag.data.contracts import DataError, canonical
+from deeprag.data.contracts import DataError, canonical, digest
 from deeprag.generation import qwen, transport
 from deeprag.generation.offline import GenerationRequest
 from deeprag.query import Planner, QueryContext, fingerprint, make_window, next_query
@@ -107,8 +107,14 @@ def test_bridge_example_projection_and_checks(monkeypatch):
         assert receipt.usage.total == 585 and "DO_NOT_KEEP" not in repr(receipt)
         assert all(key not in str(body) for key in ("scope-1", "document_id", "sample_id"))
     assert json.loads(calls[0]["messages"][1]["content"]) == {"question": BRIDGE}
-    assert set(json.loads(calls[1]["messages"][1]["content"])) == {
-        "target", "relation", "evidence"}
+    visible = json.loads(calls[1]["messages"][1]["content"])
+    assert visible == dict(question=BRIDGE, subject="Glass Harbor", target=ctx.window.query,
+                           relation="author", evidence=ctx.window.context)
+    old = dict(target=ctx.window.query, relation="author", evidence=ctx.window.context,
+               window_id=ctx.window.identity)
+    stale = replace(result.receipt, input_digest=digest(old))
+    with pytest.raises(DataError, match="INVALID_RECEIPT"):
+        next_query(2, replace(result, receipt=stale), ctx)
     assert ctx.window.identity not in json.dumps(calls[1])
     assert "DO_NOT_KEEP" not in repr((ctx, result, second))
 
@@ -227,6 +233,8 @@ def test_invalid_binding_never_fills_slot(reply, reason):
 
 @pytest.mark.parametrize("evidence", [
     "Iris Vale wrote another story about Glass Harbor.",
+    "Glass Harbor is a book edited by Iris Vale and published by North Press.",
+    "Glass Harbor was edited by Iris Vale.",
     "Iris Vale is not the author of Glass Harbor.",
     "Iris Vale interviewed the author of Glass Harbor.",
     "Iris Vale is the author of Other Stories.",
@@ -239,6 +247,37 @@ def test_entity_mention_alone_is_not_support(evidence):
     _, binding, decision, _ = bridge(found(candidate()), windows("Notes", (evidence,)))
     assert binding.reason == "UNSUPPORTED_ENTITY"
     assert decision.query == BRIDGE
+
+
+def test_bridge_cited_antecedent_keeps_both_local_sources():
+    intro, link = "Glass Harbor is a novel.", "Its author is Iris Vale."
+    reply = found(candidate(refs=("S2", "S1")))
+    _, result, second, calls = bridge(reply, windows("Glass Harbor", (intro, link)))
+    assert second.dependency_complete and len(calls) == 2
+    assert [(s.ref, s.text) for s in result.sources] == [("S1", intro), ("S2", link)]
+    for hits in (windows("Other", (intro,)) + windows("Glass Harbor", (link,)),
+                 windows("Glass Harbor", (link, intro)),
+                 windows("Glass Harbor", ("Another book predates Glass Harbor.", link)),
+                 windows("Glass Harbor", (intro, "It mentions Iris Vale.")),
+                 windows("Glass Harbor", ("Mira Hale is the author of Glass Harbor.", link))):
+        _, result, second, _ = bridge(reply, hits)
+        assert not result.entity and not second.dependency_complete
+
+
+def test_bridge_expanded_projection_obeys_existing_input_cap():
+    from deeprag.query.tasks import BridgeRequest, OfflineTasks
+
+    request = BridgeRequest("Q" * 1024, "Q", "T" * 1024, "role", "x" * 1200, "a" * 64)
+    tasks = OfflineTasks(httpx.MockTransport(lambda _: pytest.fail("oversized request sent")))
+    result = asyncio.run(tasks.exchange(request))
+    assert result.error == "INPUT_BUDGET" and not result.receipt.settled
+
+
+def test_bridge_ambiguity_precedes_semantic_support_but_never_bypasses_local_refs():
+    _, result, _, _ = bridge(found(candidate(), candidate("Mira Hale")))
+    assert result.reason == "AMBIGUOUS" and not result.entity
+    _, result, _, _ = bridge(found(candidate(), candidate("Mira Hale", ("S99",))))
+    assert result.reason == "UNKNOWN_REF"
 
 
 def test_homonyms_and_unreported_conflict():
@@ -457,7 +496,7 @@ def test_typed_projection_does_not_serialize_nested_records():
     with pytest.raises(DataError, match="UNSAFE_QUESTION"):
         PlanRequest({"question": BRIDGE, "answer": "hidden"})
     with pytest.raises(DataError, match="UNSAFE_BRIDGE_INPUT"):
-        BridgeRequest("Which?", "author", {"type": "bridge"}, "a" * 64)
+        BridgeRequest(BRIDGE, "Glass Harbor", "Which?", "author", {"type": "bridge"}, "a" * 64)
 
 
 def verb_bridge(facts, relation="defeated", known="Rowan", entity="Morgan",
@@ -474,6 +513,19 @@ def verb_bridge(facts, relation="defeated", known="Rowan", entity="Morgan",
     result = asyncio.run(planner.bind(ctx.plan, window))
     second = next_query(2, result, replace(ctx, visited=(window.query,), window=window))
     return window.query, result, second
+
+
+@pytest.mark.parametrize("fact,accepted", [
+    ("Morgan is a pilot based in the Rowan Islands.", True),
+    ("Morgan is based in Hill City, miles from Rowan Islands.", False),
+    ("Morgan is not based in the Rowan Islands.", False),
+    ("The pilot based in the Rowan Islands replaced Morgan.", False),
+])
+def test_bridge_literal_relation_must_link_the_arguments(fact, accepted):
+    _, result, second = verb_bridge((fact,), relation="based in", known="Rowan Islands",
+                                    clause="who is based in the Rowan Islands")
+    assert (result.entity == "Morgan") is accepted
+    assert second.dependency_complete is accepted
 
 
 @pytest.mark.parametrize("fact", ["Morgan defeated Rowan.", "Rowan was defeated by Morgan."])
@@ -545,12 +597,11 @@ def test_bridge_nominal_possessive_and_reverse():
 
 @pytest.mark.parametrize("task", ["plan", "bridge"])
 def test_qwen_wire_schema(task):
-    from deeprag.data.contracts import digest
     from deeprag.multihop.calls import chat_limit
     from deeprag.query.tasks import BridgeRequest, PlanRequest, _profiles, _validate, prepare
 
     request = (PlanRequest(BRIDGE) if task == "plan" else
-               BridgeRequest(BRIDGE, "author", FACT, "a" * 64))
+               BridgeRequest(BRIDGE, "Glass Harbor", BRIDGE, "author", FACT, "a" * 64))
     payload, identity, _, local = prepare(request, _profiles(CONFIGS), SETTINGS.llm)
     body = json.loads(payload)
     wire = body["response_format"]["json_schema"]

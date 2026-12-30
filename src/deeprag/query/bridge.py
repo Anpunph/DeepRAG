@@ -51,7 +51,7 @@ def pack_window(context: QueryContext, query: str, hits: Sequence[Chunk]) -> Win
 
 
 def bridge_request(plan: Plan, window: Window) -> BridgeRequest:
-    if (plan.kind != "bridge" or plan.error or not plan.receipt.settled
+    if (plan.kind != "bridge" or plan.error or len(plan.subjects) != 1 or not plan.receipt.settled
             or window.plan_id != plan.identity or not window.scope or not window.strategy):
         raise DataError("WRONG_WINDOW")
     # Verify the visible projection even if a caller supplied a reconstructed window.
@@ -73,23 +73,31 @@ def bridge_request(plan: Plan, window: Window) -> BridgeRequest:
         lines.append(f"[{source.ref}] {source.text}\n")
     if "".join(lines) != window.context or len(window.context) > SETTINGS.context.budget:
         raise DataError("WRONG_WINDOW")
-    return BridgeRequest(window.query, plan.relation, window.context, window.identity)
+    return BridgeRequest(plan.question, plan.subjects[0], window.query, plan.relation,
+                         window.context, window.identity)
+
+
+_PRONOUN = re.compile(r"^(he|she|it|his|her|its|their|they)\b")
+
+
+def _usable(source: Source) -> bool:
+    return (safe(source.text) and safe(source.title)
+            and not re.search(r"\b(not|never|no|possibly|rumou?r|reportedly|denied)\b|n['’]t\b",
+                              normalize(source.text)))
 
 
 def _supports(source: Source, entity: str, known: str, relation: str, role: str | None) -> bool:
     """The model judges meaning. Require visible arguments and reject explicit contradictions."""
     title, text = normalize(source.title), normalize(source.text)
     name, subject = normalize(entity), normalize(known)
-    if (name == subject or not safe(source.text) or not safe(source.title)
-            or not (contains(source.text, entity) or source.title == entity)
-            or re.search(r"\b(not|never|no|possibly|rumou?r|reportedly|denied)\b|n['’]t\b", text)):
+    if name == subject or not (contains(source.text, entity) or source.title == entity):
         return False
     before, _, after = text.partition(name)
     if before.endswith((" and ", " or ")) or after.startswith((" and ", " or ")):
         return False
     if not contains(text, subject):
         if title == subject:
-            if not re.match(r"^(he|she|it|his|her|its|their|they)\b", text):
+            if not _PRONOUN.match(text):
                 return False
         else:
             # "Name (qualifier)" identifies "Name qualifier" only with an explicit subject.
@@ -122,9 +130,23 @@ def _supports(source: Source, entity: str, known: str, relation: str, role: str 
             return argument.split(",")[0].split("(")[0].strip(" .!?") == name
         return "," in text
     if contains(text, label) and contains(text, subject):
+        # A literal link must fall between the arguments and touch the second.
+        # Keep the stricter assignment check above for explicit nominal roles.
+        if role == "nominal":
+            return False
+        predicate = re.escape(normalize(relation))
+        for left, right in ((subject, name), (name, subject)):
+            link = re.search(rf"(?<!\w){predicate} (?:the )?{re.escape(right)}(?!\w)", text)
+            if link and contains(text[:link.start()], left):
+                return True
         return False
-    # A model-supported paraphrase can use a different predicate or an inverse relation.
-    if contains(text, label) or re.search(r"\b(is|was|are|were|has|had|of|by)\b|['’]s\b", text):
+    if role == "nominal" and not contains(text, label):
+        # "Role of X" needs more than generic attribution ("by Y"). Preserve
+        # alternate nominal wording and direct subject-verb-object statements.
+        if any(contains(text, form) for form in
+               (f"of {subject}", f"{subject}'s", f"{subject}’s")):
+            return True
+    elif contains(text, label) or re.search(r"\b(is|was|are|were|has|had|of|by)\b|['’]s\b", text):
         return True
     predicate, _, tail = after.partition(subject)
     return not before and len(predicate.split()) == 1 and not tail.strip(" .!?")
@@ -160,15 +182,28 @@ def resolve(plan: Plan, window: Window, receipt: Receipt, data: dict) -> Binding
             source = by_ref.get(ref)
             if not source:
                 return reject("UNKNOWN_REF")
-            if not _supports(source, entity, known, request.relation, role):
-                return reject("UNSUPPORTED_ENTITY")
             linked.setdefault(entity, set()).add(source)
     if status == "ambiguous" or len(linked) != 1:
         return reject("AMBIGUOUS", "ambiguous")
     entity, = linked
     sources = tuple(s for s in window.sources if s in linked[entity])
+    if not all(_usable(s) for s in sources):
+        return reject("UNSUPPORTED_ENTITY")
+    direct = {s for s in sources if _supports(s, entity, known, request.relation, role)}
+    subject = normalize(known)
+    for source in sources:
+        if source in direct:
+            continue
+        # An earlier subject introduction can ground a cited pronoun. It must not
+        # substitute for a direct link, conceal a competing link or cross articles.
+        if (source.sent_id != 0 or normalize(source.title) != subject
+                or not re.match(rf"{re.escape(subject)}(?!\w)", normalize(source.text))
+                or contains(source.text, entity)
+                or not any(s.document_id == source.document_id and s.sent_id > source.sent_id
+                           and _PRONOUN.match(normalize(s.text)) for s in direct)):
+            return reject("UNSUPPORTED_ENTITY")
     for source in window.sources:
-        if source in sources:
+        if source in direct:
             continue
         text = normalize(source.text)
         observed = bridge_role(text, known, request.relation)

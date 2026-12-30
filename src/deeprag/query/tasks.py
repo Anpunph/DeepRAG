@@ -42,14 +42,15 @@ Where was the writer of Blue Sky born? -> bridge, ["Blue Sky"], writer,
 Who is the writer of Blue Sky? / Blue Sky's writer; Where was {bridge} born? / {bridge} birthplace.
 """
 _BRIDGE = _SYSTEM + (
-    "Extract the unique entity for the requested relation and subject. Copy the entity "
-    "verbatim from a visible sentence or its title and the relation verbatim from the "
-    "request. Use only exact local sentence IDs in refs, e.g. [\"S1\", \"S2\"]. "
-    "Judge the relationship from the cited evidence, not word overlap. Allow synonyms, "
-    "inverse wording with the same meaning, and pronouns with a unique referent. "
-    "Reject reversals, negation and mere co-occurrence. "
-    "Do not merge homonyms. Return ambiguous for conflicts or missing with no candidates "
-    "if unsupported."
+    "Find only the unique intermediate entity for target. Use question and subject to "
+    "disambiguate the relation, direction, entity type and qualifiers. Require affirmative "
+    "evidence of that exact role. Reject reversals, related roles and mere co-occurrence. "
+    "If target or relation contradicts the question, return missing with []. "
+    "Allow equivalent wording. Resolve references only with a unique antecedent in the "
+    "same article. Never join homonyms. Copy entity verbatim from a cited sentence or its "
+    "title, relation verbatim from input. Cite minimal supporting local IDs in refs, "
+    'e.g. ["S1","S2"], including any needed antecedent. For conflicts or multiple plausible '
+    "entities return ambiguous with candidates. If unsupported return missing with []."
 )
 
 
@@ -64,14 +65,18 @@ class PlanRequest:
 
 @dataclass(frozen=True, slots=True)
 class BridgeRequest:
+    question: str
+    subject: str
     target: str
     relation: str
     evidence: str
     window_id: str
 
     def __post_init__(self) -> None:
-        fields = (self.target, self.relation, self.evidence, self.window_id)
+        fields = (self.question, self.subject, self.target, self.relation, self.evidence, self.window_id)
         if (not all(type(x) is str for x in fields)
+                or not safe(self.question) or not safe(self.subject)
+                or len(self.question) > 1024 or len(self.subject) > 160
                 or not safe(self.target) or not safe(self.relation)
                 or len(self.target) > 1024 or len(self.relation) > 160
                 or len(self.evidence) > 1200 or not re.fullmatch(r"[0-9a-f]{64}", self.window_id)):
@@ -108,7 +113,7 @@ def _profiles(folder: Path) -> Profiles:
     for key, task in (("plan", cfg.plan), ("bridge", cfg.bridge)):
         version = "v2" if key == "plan" else "v1"
         if ((task.schema, task.prompt, task.parameters) !=
-                (f"{key}-{version}", f"{key}-prompt-{version}", key + "-limits-v1")
+                (f"{key}-{version}", f"{key}-prompt-v2", key + "-limits-v1")
                 or not 1 <= task.max_input_tokens <= 4096
                 or not 1 <= task.max_output_tokens <= 512):
             raise DataError("INVALID_TASK_PROFILE")
@@ -191,7 +196,8 @@ def prepare(request: PlanRequest | BridgeRequest, profiles: Profiles,
         visible = asdict(request)
     elif type(request) is BridgeRequest:
         task, prompt, schema = profiles.bridge, _BRIDGE, _BRIDGE_SCHEMA
-        visible = dict(target=request.target, relation=request.relation, evidence=request.evidence)
+        visible = dict(question=request.question, subject=request.subject, target=request.target,
+                       relation=request.relation, evidence=request.evidence)
     else:
         raise DataError("UNSAFE_REQUEST")
     wire_schema = _qwen_schema(schema)

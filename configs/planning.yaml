@@ -9,7 +9,7 @@ plan:
   max_output_tokens: 512
 bridge:
   schema: bridge-v1
-  prompt: bridge-prompt-v1
+  prompt: bridge-prompt-v2
   parameters: bridge-limits-v1
   max_input_tokens: 4096
   max_output_tokens: 512
