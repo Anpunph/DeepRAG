@@ -1,8 +1,8 @@
 # 当前进度
 
-Phase 0–3、Phase 4 E6 工程与三臂对照、E5-v2 和固定轨迹问答已合并。本分支基于 [PR #24](https://github.com/Anpunph/DeepRAG/pull/24) 合并点 `d587156`。
+Phase 0–3、Phase 4 E6 三臂对照、E5-v2、共享桥接及独立 Mixed 合成评测已合并。本轮基于 [PR #25](https://github.com/Anpunph/DeepRAG/pull/25) 合并点 `d2f7e1e`。
 
-- **本轮**　独立 Mixed 合成集覆盖四类共 8 题。Windows 上 [6 项离线单测](../tests/phase4/test_routing.py)通过，验证路线与实际轮数、等价路径、错误分类、同题配对及标签隔离。未运行 Linux 集成或真实评测。
+- **本轮**　[Mixed 评测准备](MIXED.md)沿用四类 8 题、13 篇文档，新增跨集合去重、盲审表、冻结与校验、三臂 Mock 适配和离线回读。Windows 定向合成测试 10 项通过，1 项 Linux 集成因 `fcntl` 和管道限制跳过。未接触真实实验数据，未发布正式冻结结果。
 
 - **上轮**　[共享桥接离线复核](RESULTS.md#共享桥接离线复核)在同一次抽取中补入原问和主体，修正关系定位与同篇指代验证。89 项相关测试通过。Phase 4 固定 320 次历史输出，有依据的填槽 74 → 104，误拒 127 → 97，已识别误接受 8 → 0（同一题重复），未决中获接受 13 → 14。Phase 3 缺逐题文件，仅复用已发布统计和案例。未调用真实模型，提示词效果待验证。仓库外资产在 `/workspace/deeprag-data/acceptance/bridge-v2/`。
 
@@ -12,4 +12,4 @@ Phase 0–3、Phase 4 E6 工程与三臂对照、E5-v2 和固定轨迹问答已�
 
 - **历史实测**　[Smoke](RESULTS.md#phase-4-e6-双协议真实-smoke) 120 题次，[Development](RESULTS.md#phase-4-e6-development-三臂对照) 双协议自然与等预算共 1,200 题次。官方 12 项与逐题复算一致。自然组无技术失败，等预算 1 次 503 和 8 次超时均计零、冻结占额且未重发。含恢复共 4,949.5 秒，Qwen 名义上界 ¥1.2366756，实付未核账。
 - **结论**　自然组 E6 对 E5 少 32.6% 检索轮数，Qwen Token 仅少 0.2%。Distractor、Pooled 的 Joint F1 分别下降 6.45、8.47 点，95% 配对区间均低于零。等预算分别下降 4.77、0.57 点，区间跨零。四组点估计均低于 E4。标题可见仍会漏证。
-- **下一步**　人工审核。新桥接提示词的真实验证与[E5-v2 端到端配对](EVALUATION_PLAN.md#e5-v2-固定两跳配对)待另行授权。独立路由混合集待云端 Linux 集成、跨集合去重、审核和冻结，A3 按既有协议安排。Phase 4 尚未全部验收，未进入 Phase 5，Final 保持封存。
+- **下一步**　`feat/phase4-routing-prep` 等待云端 E6-v2 完成，暂不创建 PR。Mixed 待 Linux 集成及获批后的真实去重、人工审核和冻结，真实调用仍受限。新桥接提示词的真实验证与[E5-v2 端到端配对](EVALUATION_PLAN.md#e5-v2-固定两跳配对)待另行授权。A3 按既有协议安排。Phase 4 尚未全部验收，未进入 Phase 5，Final 保持封存。
