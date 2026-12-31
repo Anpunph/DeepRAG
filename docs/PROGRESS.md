@@ -1,6 +1,8 @@
 # 当前进度
 
-**Phase 4 核心任务已完成并通过验收，现有算法冻结。** [主线正式实验](RESULTS.md#phase-4-验收总结)共 2,160 题次，含 12 次技术失败。双协议 Smoke、Development 三臂对照、E6/E6-v2 双臂配对和 [Mixed v1 正式路由评测](RESULTS.md#mixed-v1-正式路由评测)均已封存并评分。Phase 5 尚未启动，Final 保持封存。
+**Phase 5 · P5-01 已归档。** [四组离线复验](RESULTS.md#p5-01-coverage-v2-复验与结论)保留 400 题次，历史、v1、v2 分别装全 341、248、341 次。v2 新增 28 句，未补全或退化，成功替换 0 次。两版保留为实验策略，E7 暂沿用 E6-v2 原装箱。复用此前 Windows 11 项合成测试和 1 项定向回归。P5-02 未启动，Final 保持封存。
+
+**Phase 4 核心任务已完成并通过验收，现有算法冻结。** [主线正式实验](RESULTS.md#phase-4-验收总结)共 2,160 题次，含 12 次技术失败。双协议 Smoke、Development 三臂对照、E6/E6-v2 双臂配对和 [Mixed v1 正式路由评测](RESULTS.md#mixed-v1-正式路由评测)均已封存并评分。
 
 **[E6/E6-v2 Development 真实配对](RESULTS.md#e6-v2-development-真实配对)**　[PR #28](https://github.com/Anpunph/DeepRAG/pull/28) 合并后，云端使用 `c3ea952` 完成 Development 四批评分和封存。同一批 100 题共 400 对、800 题次。
 
