@@ -1,4 +1,4 @@
-"""Two typed, mock-only Qwen tasks. Nothing here grants a live release."""
+"""Typed, mock-only Qwen tasks. Nothing here grants a live release."""
 
 import json
 import re
@@ -52,6 +52,16 @@ _BRIDGE = _SYSTEM + (
     'e.g. ["S1","S2"], including any needed antecedent. For conflicts or multiple plausible '
     "entities return ambiguous with candidates. If unsupported return missing with []."
 )
+_ASSESS = _SYSTEM + """Judge Q (the whole question) from visible evidence, then check each
+subquestion in order. Do not answer. Plans are hints. Accept direct support, aliases or a
+complete alternative path for Q even if a planned step lacks evidence. When a bridge is
+needed, link the same entity across hops and respect direction. Compare like properties,
+units and dates. A title or shared name alone is not proof.
+Use supported with minimal citations, or name the missing entity, attribute, relation or chain.
+Use conflict only for incompatible claims relevant to Q about the same subject and property
+under the same conditions. Cite both sides. Allow compatible values and unit conversions.
+Different subjects, times and uncertainty are not conflicts. Give a short factual basis or
+precise gap in detail. Cite local S IDs and short verbatim body quotes. Gaps may lack citations."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +71,20 @@ class PlanRequest:
     def __post_init__(self) -> None:
         if type(self.question) is not str or len(self.question) > 1024 or not safe(self.question):
             raise DataError("UNSAFE_QUESTION")
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceRequest:
+    question: str
+    subquestions: tuple[str, ...]
+    evidence: str
+
+    def __post_init__(self) -> None:
+        PlanRequest(self.question)
+        if (type(self.subquestions) is not tuple or len(self.subquestions) > 2
+                or any(type(q) is not str or not q.strip() or len(q) > 512 for q in self.subquestions)
+                or type(self.evidence) is not str or not self.evidence.strip() or len(self.evidence) > 1200):
+            raise DataError("UNSAFE_EVIDENCE_INPUT")
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +164,11 @@ _CANDIDATE = _record(entity=_text(120), relation=_text(160),
                      refs=_list(_text(32), 1, 30, unique=True))
 _BRIDGE_SCHEMA = _record(status=_text(10, enum=["found", "missing", "ambiguous"]),
                          candidates=_list(_CANDIDATE, 0, 8))
+_FINDING = _record(target=_text(1, enum=["Q", "1", "2"]),
+                   finding=_text(10, enum=["supported", "entity", "attribute", "relation",
+                                           "chain", "conflict"]),
+                   detail=_text(256),
+                   citations=_list(_record(ref=_text(32), quote=_text(160)), 0, 30))
 
 
 def _validate(value: object, spec: dict) -> None:
@@ -188,7 +217,7 @@ def _qwen_schema(value):
     return value
 
 
-def prepare(request: PlanRequest | BridgeRequest, profiles: Profiles,
+def prepare(request: PlanRequest | BridgeRequest | EvidenceRequest, profiles: Profiles,
             model: LLM) -> tuple[bytes, tuple, Profile, dict]:
     """Pure request construction shared by dispatch and disconnected verification."""
     if type(request) is PlanRequest:
@@ -198,6 +227,12 @@ def prepare(request: PlanRequest | BridgeRequest, profiles: Profiles,
         task, prompt, schema = profiles.bridge, _BRIDGE, _BRIDGE_SCHEMA
         visible = dict(question=request.question, subject=request.subject, target=request.target,
                        relation=request.relation, evidence=request.evidence)
+    elif type(request) is EvidenceRequest:
+        task = Profile("evidence-v1", "evidence-prompt-v1", "evidence-limits-v1", 4096, 512)
+        prompt = _ASSESS
+        count = 1 + len(request.subquestions)
+        schema = _record(checks=_list(_FINDING, count, count))
+        visible = asdict(request)
     else:
         raise DataError("UNSAFE_REQUEST")
     wire_schema = _qwen_schema(schema)
@@ -230,7 +265,7 @@ class OfflineTasks:
             raise DataError("INVALID_PLANNING_PROFILE")
         self._settings, self.profiles, self._mock = settings, _profiles(folder), mock
 
-    async def exchange(self, request: PlanRequest | BridgeRequest) -> Result:
+    async def exchange(self, request: PlanRequest | BridgeRequest | EvidenceRequest) -> Result:
         model = self._settings.llm
         payload, identity, task, schema = prepare(request, self.profiles, model)
         bound = identity[-1]
