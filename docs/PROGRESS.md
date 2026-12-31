@@ -1,6 +1,8 @@
 # 当前进度
 
-**Phase 4 核心任务已完成并通过验收，现有算法冻结。** [主线正式实验](RESULTS.md#phase-4-验收总结)共 2,160 题次，含 12 次技术失败。双协议 Smoke、Development 三臂对照、E6/E6-v2 双臂配对和 [Mixed v1 正式路由评测](RESULTS.md#mixed-v1-正式路由评测)均已封存并评分。Phase 5 尚未启动，Final 保持封存。
+**Phase 5 · P5-01**　基于 `6821408` 新增独立上下文治理与[四组配对回放](CONTEXT_REPLAY.md)。Windows 此前 7 项合成测试通过。审查修复不同主体相同属性句被降权的问题，定向验证 4 项通过（含新增回归 1 项）。云端待核对历史 51 次漏装的补全及原 341 次装全的退化。Final 保持封存。
+
+**Phase 4 核心任务已完成并通过验收，现有算法冻结。** [主线正式实验](RESULTS.md#phase-4-验收总结)共 2,160 题次，含 12 次技术失败。双协议 Smoke、Development 三臂对照、E6/E6-v2 双臂配对和 [Mixed v1 正式路由评测](RESULTS.md#mixed-v1-正式路由评测)均已封存并评分。
 
 **[E6/E6-v2 Development 真实配对](RESULTS.md#e6-v2-development-真实配对)**　[PR #28](https://github.com/Anpunph/DeepRAG/pull/28) 合并后，云端使用 `c3ea952` 完成 Development 四批评分和封存。同一批 100 题共 400 对、800 题次。
 
