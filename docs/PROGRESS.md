@@ -1,8 +1,8 @@
 # 当前进度
 
-本轮将 [PR #26](https://github.com/Anpunph/DeepRAG/pull/26) 的 E6-v2（`main` 合并点 `4749ef4`）和 [Mixed 准备分支](https://github.com/Anpunph/DeepRAG/commit/56b50279976c31268e7ee961a0a80f274268bdeb)（`56b5027`）集成至 `feat/phase4-integration`。保留原 E6，未调整算法、索引或账本。
+[PR #27](https://github.com/Anpunph/DeepRAG/pull/27) 已合并至 `main`（`6f5c4fd`）。[Mixed](MIXED.md) 保留四类 8 题、13 篇文档和两组 Mock 对照。E6、E6-v2 算法与原账本保持不变。
 
-- **本轮**　[Mixed](MIXED.md) 保留四类 8 题、13 篇文档以及去重、盲审、冻结和隔离回读，增加 E6/E6-v2 的 Mock 配对统计。补齐 [Development 四批入口与分析](E6_PAIR.md)。整次实验名义上限 ¥2，四批各至多 ¥0.50，单臂至多 ¥0.25。Windows 新增预算边界测试通过，Linux 账本预算验证跳过。其余复用集成验证的 13 项通过、3 项因管道或 Lite 依赖跳过。未执行真实预检、模型调用、正式冻结或实验。
+- **本轮**　[Development 四批实验](E6_PAIR.md) 的 ¥2 为费用目标。撤回额外金额分摊、历史三臂包依赖和跨档指纹比对，复用只读 Lite 库和冻结评分视图。Windows 本次补验冻结清单与评分参考数据的完整性，1 项通过。其余逻辑未变，沿用上轮 2 项通过的结果，账本配额和 Lite 集成 2 项仍待 Linux 验收。未执行真实预检、模型调用、索引重建或正式实验。
 
 - **历史离线**　[E6-v2 离线回放](RESULTS.md#e6-v2-离线回放)与 34 项相关测试通过。397 次有效历史运行中跳过规划 4 次，预计平均检索 1.60 轮，多跳均未触发正文早停。用同一新版桥接校验的 359 对中，装全 271 → 310，仍有 3 次退化。38 次缺相符榜单，另保留 3 次历史失败。无真实调用、建库或问答复测。资产在仓库外 `/workspace/deeprag-data/acceptance/e6-v2/`。PR #26 的两题 Linux 模拟配对只验证小样本接入。
 
@@ -14,4 +14,4 @@
 
 - **历史实测**　[Smoke](RESULTS.md#phase-4-e6-双协议真实-smoke) 120 题次，[Development](RESULTS.md#phase-4-e6-development-三臂对照) 双协议自然与等预算共 1,200 题次。官方 12 项与逐题复算一致。自然组无技术失败，等预算 1 次 503 和 8 次超时均计零、冻结占额且未重发。含恢复共 4,949.5 秒，Qwen 名义上界 ¥1.2366756，实付未核账。
 - **结论**　自然组 E6 对 E5 少 32.6% 检索轮数，Qwen Token 仅少 0.2%。Distractor、Pooled 的 Joint F1 分别下降 6.45、8.47 点，95% 配对区间均低于零。等预算分别下降 4.77、0.57 点，区间跨零。四组点估计均低于 E4。标题可见仍会漏证。
-- **下一步**　按集成提交在 Linux 验收。Mixed 待真实跨集去重、人工审核和冻结，仍限 Mock。E6/E6-v2 真实配对须先确认原库可读、部署一致及逐批授权。共享桥接验证、[E5-v2 端到端配对](EVALUATION_PLAN.md#e5-v2-固定两跳配对)待另行授权，A3 沿用 E7 母组协议。Phase 4 尚未全部验收，未进入 Phase 5，Final 保持封存。
+- **下一步**　Linux 复核批处理的配额和只读索引接入。[E6/E6-v2 真实配对](EVALUATION_PLAN.md#e6-v2-自适应配对)沿用原实验入口。Mixed 待真实跨集去重、人工审核和冻结。共享桥接验证、[E5-v2 端到端配对](EVALUATION_PLAN.md#e5-v2-固定两跳配对)待另行授权，A3 沿用 E7 母组协议。Phase 4 尚未全部验收，未进入 Phase 5，Final 保持封存。
