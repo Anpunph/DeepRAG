@@ -26,7 +26,7 @@ v0.3 前置。P3-01～05 计划、约束、桥接、动态检索、跨轮融合�
 
 [E6-v2 离线回放](RESULTS.md#e6-v2-离线回放)、[双臂批处理验收](E6_PAIR.md)和 [Development 真实配对](RESULTS.md#e6-v2-development-真实配对)已完成。四批共 400 对，E6-v2 的 Joint F1 均提高，检索轮数增加。1 次技术失败计零。
 
-[Mixed](MIXED.md) 八题已完成跨集去重、人工复核和冻结。E4/E5/E6 三臂及 E6/E6-v2 双臂保留 Mock，已接入真实评测，待 Linux 离线集成验证和正式错路由评估。A3 随 E7 母组按[既有方案](EVALUATION_PLAN.md)执行。
+[Mixed](MIXED.md) 八题已完成跨集去重、人工复核和冻结。E4/E5/E6 三臂及 E6/E6-v2 双臂保留 Mock，已接入真实评测并通过 Linux 离线集成验证，待正式错路由评估。A3 随 E7 母组按[既有方案](EVALUATION_PLAN.md)执行。
 
 ## Phase 5 上下文与证据验证 · v0.4
 

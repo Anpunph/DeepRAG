@@ -94,6 +94,36 @@ def test_deleted_window_and_catalog_version():
         DenseIndex(index.scope, (chunk, chunk), index.vectors[:2], digest("version"))
 
 
+def test_resume_schema_only_collections(tmp_path, monkeypatch):
+    # Independent synthetic scope whose Lite collection ID ends in the byte 0x27.
+    plain, quoted = fixture(), fixture(191)
+    with Lite(tmp_path, build=True) as db:
+        create = db.client.create_collection
+
+        def interrupt(name, *, schema):
+            # Reproduce the original writer's two possible schema-only states.
+            create(name, schema=schema)
+            create(quoted.name, schema=schema)
+            raise InterruptedError
+
+        monkeypatch.setattr(db.client, "create_collection", interrupt)
+        with pytest.raises(InterruptedError):
+            db.stage(plain)
+
+    with Lite(tmp_path, build=True) as db:
+        db.stage(plain)
+        db.stage(quoted)
+        assert db.ready[plain.name] == plain.name
+        assert db.ready[quoted.name] != quoted.name
+        assert db.client.list_indexes(quoted.name) == []
+
+    with Lite(tmp_path) as reader:
+        for index in (plain, quoted):
+            assert index.name == "c_" + index.version
+            reader.verify(index)
+            assert reader.search(index, index.vectors[0], 1)[0][0] == index.chunks[0].chunk_id
+
+
 def test_partial_writes_and_reject_corruption(tmp_path, monkeypatch):
     index = fixture()
     with Lite(tmp_path, build=True) as db:

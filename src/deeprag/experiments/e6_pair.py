@@ -37,9 +37,13 @@ def batch_budget(comparison, count, seconds, *, split="Development", protocol="D
 
 def _collections(client):
     """Map stored scopes to existing Lite collections."""
+    from deeprag.retrieval.lite import collection_name
+
     names = {}
     for name in client.list_collections():
-        if name.startswith("c_") and valid_id(name[2:]):
+        logical = name.rstrip("_")
+        if (logical.startswith("c_") and valid_id(logical[2:])
+                and collection_name(client, logical) == name):
             # Lite stores the same corpus_version on every row of a collection.
             for row in client.query(name, filter="", output_fields=["corpus_version"], limit=1):
                 names.setdefault(row["corpus_version"], []).append(name)
@@ -64,7 +68,7 @@ def _cases(inputs, protocol, deployment, lite, encoder, scorer, *, split="Develo
                 ordered = sorted(rows, key=lambda row: row["chunk_id"])
                 vectors = np.asarray([row["vector"] for row in ordered], dtype="<f4")
                 index = DenseIndex(key, chunks, vectors, deployment.space)
-                if index.name == name:
+                if index.name == name.rstrip("_"):
                     lite.verify(index)
                     break
             else:
