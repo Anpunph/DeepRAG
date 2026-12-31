@@ -1,6 +1,8 @@
 # 当前进度
 
-**Phase 4 已完成 [E6/E6-v2 Development 真实配对](RESULTS.md#e6-v2-development-真实配对)。** [PR #28](https://github.com/Anpunph/DeepRAG/pull/28) 合并后，云端使用 `c3ea952` 完成四批评分和封存。同一批 100 题共 400 对、800 题次。独立 Mixed 正式评测仍待完成。
+**Phase 4 核心任务已完成并通过验收，现有算法冻结。** [主线正式实验](RESULTS.md#phase-4-验收总结)共 2,160 题次，含 12 次技术失败。双协议 Smoke、Development 三臂对照、E6/E6-v2 双臂配对和 [Mixed v1 正式路由评测](RESULTS.md#mixed-v1-正式路由评测)均已封存并评分。Phase 5 尚未启动，Final 保持封存。
+
+**[E6/E6-v2 Development 真实配对](RESULTS.md#e6-v2-development-真实配对)**　[PR #28](https://github.com/Anpunph/DeepRAG/pull/28) 合并后，云端使用 `c3ea952` 完成 Development 四批评分和封存。同一批 100 题共 400 对、800 题次。
 
 - **质量与开销**　E6-v2 相对 E6 的 Joint F1 在 D/P 自然组提高 7.41/11.44 个百分点，等预算组提高 10.08/13.32 个百分点，四组各自的 95% 配对区间均高于零。装箱补全 73 次、退化 5 次。已知检索轮数 464 → 634，Qwen 请求 948 → 944。
 - **执行与复核**　[批处理](E6_PAIR.md)离线验收累计 5 项通过（Windows 3 项、Linux 2 项）。真实实验中 1 次 HTTP 429 计零、未重发，保留 26 Token 未知占额，轮数未知。名义费用 ¥1.037181，低于 ¥2 目标，实付未核账。桌面端已核对两份汇总，逐题结果留在云端 `/workspace/deeprag-data/acceptance/e6-v2-pairs/`。
@@ -15,6 +17,7 @@
 
 - **历史实测**　[Smoke](RESULTS.md#phase-4-e6-双协议真实-smoke) 120 题次，[Development](RESULTS.md#phase-4-e6-development-三臂对照) 双协议自然与等预算共 1,200 题次。官方 12 项与逐题复算一致。自然组无技术失败，等预算 1 次 503 和 8 次超时均计零、冻结占额且未重发。含恢复共 4,949.5 秒，Qwen 名义上界 ¥1.2366756，实付未核账。
 - **历史三臂结论**　自然组 E6 对 E5 少 32.6% 检索轮数，Qwen Token 仅少 0.2%。Distractor、Pooled 的 Joint F1 分别下降 6.45、8.47 点，95% 配对区间均低于零。等预算分别下降 4.77、0.57 点，区间跨零。四组点估计均低于 E4。标题可见仍会漏证。
-- **Mixed v1**　复用云端跨集去重、AI 辅助人工复核和冻结结果。四类各 2 题，13 篇文档，审核 1 人，未决 0 题。冻结目录为 `/workspace/deeprag-data/acceptance/mixed-v1/frozen/`，公开投影和清单摘要见[输入入口](../src/deeprag/experiments/mixed.py)。已接入三臂及双臂真实评测。Windows 此前 13 项离线测试通过，4 项因 Linux 依赖跳过。修复 Lite 集合枚举的导入回归后，仅复测原枚举用例，在未安装 Milvus Lite 的 Windows 环境通过。未调用真实模型。
+- **Mixed v1 数据与本地验收**　复用云端跨集去重、AI 辅助人工复核和冻结结果。四类各 2 题，13 篇文档，审核 1 人，未决 0 题。冻结目录为 `/workspace/deeprag-data/acceptance/mixed-v1/frozen/`，公开投影和清单摘要见[输入入口](../src/deeprag/experiments/mixed.py)。Windows 此前 13 项离线测试通过，4 项因 Linux 依赖跳过。修复 Lite 集合枚举的导入回归后，仅复测原枚举用例，在未安装 Milvus Lite 的 Windows 环境通过。
 - **Mixed Linux 离线验收**　[第 1 节](MIXED.md)累计 5 项通过，复用此前 4 项，原失败用例在临时 Lite 库和模拟 HTTP 下通过。另有 4 项定向回归通过。Lite 2.4.12 把集合 ID 的末字节 `0x27` 当成 SQL 单引号，现仅对受影响的新集合追加下划线，保留索引身份和已有索引。用失败库副本续建后，8 个作用域均可绑定，原 7 个集合的数据和向量缓存未变。
-- **下一步**　Mixed 正式评测待授权，预期两批分别为 24 和 16 题次，按臂保留 8 题。共享桥接的独立效果验证、[E5-v2 端到端配对](EVALUATION_PLAN.md#e5-v2-固定两跳配对)待另行授权，A3 沿用 E7 母组协议。Phase 4 尚未全部验收，未进入 Phase 5，Final 保持封存。
+- **Mixed 正式评测**　[PR #30](https://github.com/Anpunph/DeepRAG/pull/30) 合并后，云端基于 `da54c5e` 完成三臂 24 题次、双臂 16 题次的封存与评分。双臂 E6 → E6-v2 首选正确均为 6/8，路径命中 6/8 → 8/8，差值 +25 个百分点，95% 区间 [0, 62.5]。平均检索轮数 0.75 → 1.25，两臂均装全 6 题证据并答对全部 8 题。三臂 E4、E5 各保留 1 次 HTTP 429，计零且未重发。总名义费用 ¥0.0285366，实付未核账。结果在 `/workspace/deeprag-data/acceptance/mixed-v1/live/`。
+- **后续工作**　共享桥接的独立效果验证和 [E5-v2 端到端配对](EVALUATION_PLAN.md#e5-v2-固定两跳配对)保留为后续专项实验，均不作为 Phase 5 的前置条件。[A3 去动态路由消融](EVALUATION_PLAN.md#单模块消融)随 E7 母组执行。

@@ -22,11 +22,15 @@ v0.3 前置。P3-01～05 计划、约束、桥接、动态检索、跨轮融合�
 
 ## Phase 4 自适应检索 · v0.3
 
+**核心任务已完成并通过验收，现有算法冻结。** [主线正式实验](RESULTS.md#phase-4-验收总结)共 2,160 题次，含 12 次技术失败。
+
 [E6 StateGraph](DESIGN.md#自适应检索与反馈) 已合并。已完成[双协议 Smoke](RESULTS.md#phase-4-e6-双协议真实-smoke) 和 [Development 自然与等预算三臂对照](RESULTS.md#phase-4-e6-development-三臂对照)。自然组节省检索但 Joint F1 下降，等预算组保留 9 次技术失败。
 
 [E6-v2 离线回放](RESULTS.md#e6-v2-离线回放)、[双臂批处理验收](E6_PAIR.md)和 [Development 真实配对](RESULTS.md#e6-v2-development-真实配对)已完成。四批共 400 对，E6-v2 的 Joint F1 均提高，检索轮数增加。1 次技术失败计零。
 
-[Mixed](MIXED.md) 八题已完成跨集去重、人工复核和冻结。E4/E5/E6 三臂及 E6/E6-v2 双臂保留 Mock，已接入真实评测并通过 Linux 离线集成验证，待正式错路由评估。A3 随 E7 母组按[既有方案](EVALUATION_PLAN.md)执行。
+[Mixed](MIXED.md) 八题已完成跨集去重、人工复核、冻结及 Linux 离线集成验证。[正式路由评测](RESULTS.md#mixed-v1-正式路由评测)已完成 E4/E5/E6 三臂和 E6/E6-v2 双臂共 40 题次，保留 2 次技术失败。双臂可接受路径命中由 6/8 提高到 8/8，首选正确均为 6/8。
+
+共享桥接独立验证和 [E5-v2 端到端配对](EVALUATION_PLAN.md#e5-v2-固定两跳配对)列为后续专项实验，均不作为 Phase 5 的前置条件。[A3](EVALUATION_PLAN.md#单模块消融) 随 E7 母组执行。
 
 ## Phase 5 上下文与证据验证 · v0.4
 
