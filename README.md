@@ -10,9 +10,9 @@ DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文
 
 [E6-v2](docs/DESIGN.md#e6-v2-自适应路由) 沿用同一张图。高置信度单实体查询跳过规划，仍用原问检索。多跳按实际可见正文判断是否提前停止，桥接失败可回退原问。`comparison="e6_v2"` 仅供模拟单臂，`"e6_v2_natural"` 和 Development 的 `"e6_v2_equal"` 按题交替 E6、E6-v2，分别配置两臂预算。见[离线结果](docs/RESULTS.md#e6-v2-离线回放)与[配对方案](docs/EVALUATION_PLAN.md#e6-v2-自适应配对)。
 
-[四批实验命令](docs/E6_PAIR.md)使用已有 Lite 库和原配对入口，按 Development 两协议、两档预算运行并汇总。[独立 Mixed](docs/MIXED.md) 支持三臂和 E6/E6-v2 双臂 Mock。
+[四批实验命令](docs/E6_PAIR.md)使用已有 Lite 库和原配对入口，按 Development 两协议、两档预算运行并汇总。[独立 Mixed](docs/MIXED.md) 支持 E4/E5/E6 三臂和 E6/E6-v2 双臂的 Mock 与真实评测，复用冻结语料建库，封存后单独评分。
 
-沿用 [experiment 入口](src/deeprag/multihop/experiment.py)。`comparison="e6"` 单独运行模拟 E6，`"adaptive_natural"` 轮换运行 E4/E5/E6，Development 另支持 `"adaptive_equal"`。显式传入 `mock=httpx.MockTransport(handler)` 和覆盖各臂的 Budget。构造示例见[测试](tests/phase4/test_adaptive.py)。样本 result 中的 route、route_reason、progress、traces、completed、stop 分别记录首选路线、原因、进展、实际查询与榜单、轮数和停止原因。HotpotQA 三臂的 evaluate 报告保留 E5−E4，新增 e6_minus_e4 与 e6_minus_e5。Mixed 仅供离线运行并单列评测。
+沿用 [experiment 入口](src/deeprag/multihop/experiment.py)。`comparison="e6"` 单独运行模拟 E6，`"adaptive_natural"` 轮换运行 E4/E5/E6，Development 另支持 `"adaptive_equal"`。显式传入 `mock=httpx.MockTransport(handler)` 和覆盖各臂的 Budget。构造示例见[测试](tests/phase4/test_adaptive.py)。样本 result 中的 route、route_reason、progress、traces、completed、stop 分别记录首选路线、原因、进展、实际查询与榜单、轮数和停止原因。HotpotQA 三臂的 evaluate 报告保留 E5−E4，新增 e6_minus_e4 与 e6_minus_e5。Mixed 的真实入口见 [mixed_live](src/deeprag/experiments/mixed_live.py)。
 
 固定两跳专项对照也使用该入口。`comparison="e5_v2_natural"` 配对原 E5 与 E5-v2，Development 另支持 `"e5_v2_equal"`。两臂分别分配同额预算，`evaluate` 的 `paired` 差值为 v2−E5。仅第二跳回退原问时改变合榜，见[离线对照](docs/RESULTS.md#e5-v2-原问回退融合)。
 
@@ -65,7 +65,7 @@ bundle = await experiment(run_id, cases, ids, "natural", budget, mock=fake_trans
 report = evaluate(bundle, references, scorer_dir)
 ```
 
-- 可信构建端用 `frozen_inputs(split, protocol)` 从固定 bm25-v1 取问题与可见块。按 `scope_for` 绑定作用域。真实输入需已确认的 `live_profile(编码版本, 重排版本)`、以该 profile.space 构造的 DenseIndex、只读 Lite 和 `Resources.pinned` 的两个固定分词器。先在无密钥环境启动并核验本地库，再由可信运行环境向调用端注入各自凭据。
+- 可信构建端用 `frozen_inputs(split, protocol)` 读取问题与可见块。HotpotQA 使用固定 bm25-v1，Mixed 使用冻结的 `visible.json`。按 `scope_for` 绑定作用域。真实输入需已确认的 `live_profile(编码版本, 重排版本)`、以该 profile.space 构造的 DenseIndex、只读 Lite 和 `Resources.pinned` 的两个固定分词器。先在无密钥环境启动并核验本地库，再由可信运行环境向调用端注入各自凭据。
 - 下一批真实实验待单独授权。先以相同参数和 deployment 运行 `preflight`，按返回的 binding 核准数据、派生文本、服务版本、免费权益与止付、调用及 Token 上限和期限。Budget 的 nominal 按 10⁻¹⁰ 元计，去改写计入自然 E5 组总额。获批后以 deployment、approved_binding 和 data_and_free_limits_confirmed=True 代替 mock。不同批次预先分配互不透支的额度。
 - 同一 run_id 和参数续跑，沿用原账本目录中的 `p306-<run_id>`，未知派发停发核账。结果按题保存。用 Bundle.save 存至仓库外并保留 checksum，离线 Bundle.load 后可重复评分。references 为同序的 sample_id、original_id 和 gold（answer、supporting_facts）。报告含官方输出、配对区间、证据损失、服务用量和单题耗时。Mock 用量只反映模拟，语义支持需另有审核依据。
 

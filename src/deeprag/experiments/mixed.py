@@ -1,11 +1,21 @@
-"""Mixed Mock input adapter and offline scoring of separately sealed artifacts."""
+"""Mixed input adapters and offline scoring of separately sealed artifacts."""
 import argparse
 import json
 from pathlib import Path
 
+from deeprag.config import B03_ROOT
 from deeprag.data.contracts import DataError, canonical, outside_repo
-from deeprag.data.mixed_freeze import load_references
+from deeprag.data.mixed_freeze import load_inputs, load_references
 from deeprag.evaluation.routing import load_report
+
+FROZEN = B03_ROOT / "acceptance/mixed-v1/frozen"
+VISIBLE_DIGEST = "6d21fbf4b0e027f872e800ba85bd40876cad0da9b82a415c17302881143c4e1e"
+MANIFEST_DIGEST = "08191c0c3b778b64cde2cddd48136df933b198beb3fb6bee1bf81e3d97e4324f"
+
+
+def live_inputs():
+    """The public projection alone defines the live cohort and shared corpus."""
+    return load_inputs(FROZEN / "visible.json", VISIBLE_DIGEST)
 
 
 def mock_cases(inputs):

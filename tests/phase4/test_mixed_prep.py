@@ -135,3 +135,68 @@ def test_result_roundtrip_extra_evidence_costs_and_fixed_denominators(tmp_path):
     path.write_bytes(canonical(data))
     with pytest.raises(DataError, match="WRONG_EVIDENCE"):
         load_report(path, digest(data), refs)
+
+
+def test_live_projection_and_two_sealed_batches(tmp_path, monkeypatch):
+    from test_routing import sample
+
+    from deeprag.evaluation.routing import ARMS
+    from deeprag.experiments import mixed as adapter, mixed_live
+
+    form = decisions()
+    inputs, refs = prep.reviewed(form)
+    monkeypatch.setattr(adapter, "FROZEN", tmp_path / "frozen")
+    monkeypatch.setattr(mixed_live, "WORK", tmp_path)
+    adapter.FROZEN.mkdir()
+    (adapter.FROZEN / "visible.json").write_bytes(canonical(form["visible"]))
+    assert adapter.live_inputs() == inputs  # No private side or manifest on the inference host.
+
+    checksums = []
+    for comparison in mixed_live.BATCHES:
+        rows = []
+        for arm in ARMS[comparison]:
+            for q, chunks in inputs:
+                route = "multi" if arm == "e5_natural" else "single"
+                if q.question.startswith("Uppercase: ") and arm.startswith("e6"):
+                    route = "direct"
+                if arm == "e6_v2_natural" and q == inputs[0][0]:
+                    route = "failure"
+                row = sample(q, refs, route, int(route != "direct"), arm)
+                row["trial"].update(backend="lite", meter="pinned")
+                row.update(costs={s: dict(requests=1, tokens=4, pairs=0, nominal=10 if s == "llm" else 0)
+                                  for s in ("llm", "embedding", "reranker")}, hits=0, retries=0)
+                if result := row["result"]:
+                    result["prediction"]["mode"] = "online"
+                    if result["traces"]:
+                        result["traces"] = [dict(hop=1, reranked=[], chunks={})]
+                        result["prediction"]["answer"] = "example"
+                rows.append(row)
+        data = dict(run=mixed_live._run_id(comparison), ids=[q.sample_id for q, _ in inputs],
+                    samples=rows[::-1], mode="online", profile=dict(mode="online"), comparison=comparison)
+        path = tmp_path / (comparison + ".json")
+        path.write_bytes(canonical(data))
+        checksums.append(digest(data))
+
+    audit = prep.overlap(inputs, [("external", "Other question?")])
+    files = prep._artifacts(form, inputs, refs, audit)
+    for name, blob in files.items():
+        (adapter.FROZEN / name).write_bytes(blob)
+    monkeypatch.setattr(adapter, "MANIFEST_DIGEST", json.loads(files["manifest.json"])["manifest_digest"])
+    summary = mixed_live._reports(checksums)["summary.json"]
+    assert summary["inference"]["trials"] == 40
+    assert summary["inference"]["failures"] == 1
+    assert summary["inference"]["services"]["llm"]["requests"] == 40
+    assert summary["inference"]["nominal_cny"] == 400 / 10**10
+    base = summary["batches"]["adaptive_natural"]["arms"]["e6_natural"]
+    assert base["first_route_accuracy"] == dict(n=8, count=6, rate=.75)
+    assert base["answer_f1"] == dict(n=6, mean=1)
+    assert base["transform_exact"]["count"] == 2 and not base["evidence_complete"]["count"]
+    paired = summary["batches"]["adaptive_natural"]["paired"]
+    assert paired["e6_minus_e4"]["metrics"]["acceptable_path"]["delta"] == .25
+    assert paired["e6_minus_e5"]["metrics"]["first_route_accuracy"]["delta"] == .5
+    assert summary["batches"]["e6_v2_natural"]["paired"]["n"] == 8
+    result = next(r["result"] for r in rows if r["result"])
+    result["prediction"]["mode"] = "mock"
+    path.write_bytes(canonical(data))
+    with pytest.raises(DataError, match="INVALID_COMPARISON"):
+        load_report(path, digest(data), refs)
