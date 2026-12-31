@@ -25,7 +25,7 @@ from deeprag.retrieval.lite import Lite
 
 from .calls import Gateway
 from .ledger import Batch, Budget, Journal
-from .profile import ADAPTIVE, E5_V2, PATHS, Profile, Trial, configuration, profile, scope_for
+from .profile import ADAPTIVE, E5_V2, E6_V2, PATHS, Profile, Trial, configuration, profile, scope_for
 from .retrieval import Resources, ScopedBM25
 from .runner import Bundle, Execution, run_two_hops
 
@@ -42,16 +42,16 @@ def schedule(split: str, protocol: str, comparison: str) -> tuple[str, ...]:
     mixed = (split, protocol) == ("Mixed", "Mixed")
     if not mixed and (split not in ("Smoke", "Development") or protocol not in ("Distractor", "Pooled")):
         raise DataError("WRONG_SCOPE")
-    if comparison == "e6":
-        return ("e6_natural",)
+    if comparison in ("e6", "e6_v2"):
+        return (comparison + "_natural",)
     if comparison == "adaptive_natural":
         return ("e4_natural", "e5_natural", "e6_natural")
     if comparison == "adaptive_equal" and split == "Development":
         return ("e4_equal", "e5_equal", "e6_equal")
-    if mixed:
+    if mixed and comparison != "e6_v2_natural":
         raise DataError("INVALID_COMPARISON")
-    if comparison in E5_V2 and (comparison == "e5_v2_natural" or split == "Development"):
-        return (comparison.replace("e5_v2_", "e5_"), comparison)
+    if comparison in (*E5_V2, *E6_V2) and (comparison.endswith("_natural") or split == "Development"):
+        return (comparison.replace("_v2_", "_"), comparison)
     if comparison == "equal" and split == "Development":
         return ("e4_equal", "e5_equal")
     if comparison != "natural":
@@ -87,7 +87,7 @@ def preflight(run_id: str, cases: list[tuple[Trial, Resources]], ids: list[str],
         raise DataError("INVALID_BUDGET")
     p = deployment or replace(profile(), version="p306-mock-v1")
     if deployment is not None:
-        if scope.protocol == "Mixed" or comparison == "e6":
+        if scope.protocol == "Mixed" or len(arms) == 1:
             raise DataError("MOCK_REQUIRED")
         if (p != live_profile(p.embedding_revision, p.rerank_revision)
                 or len(ids) != {"Smoke": 20, "Development": 100}[scope.split]):
