@@ -10,6 +10,7 @@ from deeprag.retrieval.chunks import Chunk
 from . import offline, qwen
 
 POLICY = "coverage-v1"
+LOCAL = "coverage-v2"
 STOP = set("a an the of for on in at by to is are was were s who what which when where "
            "how did does do and or both".split())
 
@@ -26,6 +27,73 @@ def fits(request):
     return input_tokens(request) <= SETTINGS.llm.max_input_tokens
 
 
+def refine(item, hits, baseline, *, subjects=(), binding=None):
+    """Keep the E6-v2 selection, regroup split chunks and try local repairs."""
+    hits = hits[:SETTINGS.retrieval.top_k]
+    budget = baseline.stats["budget"]
+    bridge = binding if binding and binding["status"] == "found" else {}
+    anchors = {(s["document_id"], s["sent_id"]) for s in bridge.get("sources", ())}
+    targets = {normalize(s) for s in subjects}
+    if bridge:
+        targets.add(normalize(bridge["entity"]))
+
+    def key(ref):
+        return ref["document_id"], ref["sent_id"]
+
+    refs = list(baseline.mapping.values())
+    kept = {key(r) for r in refs}
+    titles = {normalize(r["title"]) for r in refs}
+    first = {}
+    for r in refs:
+        first.setdefault(r["chunk_id"], key(r))
+    # Protect every represented chunk's first line, including both hop leaders.
+    protected = set(first.values()) | anchors
+    tails = [key(r) for r in reversed(refs) if key(r) not in protected
+             and normalize(r["title"]) not in targets]
+    missing = [r for r in baseline.stats["skipped"] if r["reason"] == "BUDGET"]
+
+    def priority(r):
+        if key(r) in anchors:
+            return 0
+        if r["sent_id"] == 0 and normalize(r["title"]) in targets - titles:
+            return 1
+        return 2
+
+    def render(wanted):
+        groups = []
+        for c in hits:
+            pairs = [(i, text) for i, text in zip(c.sentence_ids, c.sentences, strict=True)
+                     if (c.document_id, i) in wanted]
+            if pairs:
+                ids, texts = zip(*pairs)
+                groups.append(replace(c, sentence_ids=ids, sentences=texts))
+        packed = offline.pack(item, groups, budget=budget, fits=fits)
+        return packed if len(packed.mapping) == len(wanted) else None
+
+    result = baseline
+    while missing:
+        ref = min(missing, key=priority)
+        missing.remove(ref)
+        wanted = kept | {key(ref)}
+        candidate = render(wanted)
+        if candidate is None and priority(ref) < 2:
+            for tail in tails:
+                candidate = render(wanted - {tail})
+                if candidate is not None:
+                    wanted.remove(tail)
+                    tails = []
+                    break
+        if candidate is not None:
+            kept, result = wanted, candidate
+            titles.add(normalize(ref["title"]))
+    if result is baseline:
+        return baseline
+    skipped = [r for r in baseline.stats["skipped"] if key(r) not in kept]
+    skipped.extend(dict(r, reason="LOCAL_SWAP") for r in refs if key(r) not in kept)
+    result.stats.update(policy=LOCAL, retrieved=baseline.stats["retrieved"], skipped=skipped)
+    return result
+
+
 @dataclass
 class _Sentence:
     line: Chunk
@@ -40,7 +108,7 @@ class _Sentence:
 
 
 def govern(item: offline.QuestionInput, hits: list[Chunk], queries: list[str], origins: dict,
-           *, subjects=(), binding=None, budget=SETTINGS.context.budget) -> offline.Packed:
+           *, subjects=(), binding=None, budget=SETTINGS.context.budget, without=None) -> offline.Packed:
     """Allocate the next whole line to an underserved query or named target."""
     ranked = hits[:SETTINGS.retrieval.top_k]
     asked = terms(item.question)
@@ -74,7 +142,8 @@ def govern(item: offline.QuestionInput, hits: list[Chunk], queries: list[str], o
             best = max(origins[chunk.chunk_id], key=affinity)
             hop = best["hop"]
             focus = title if title in targets else hop
-            attributes = words & ((asked | questions[hop - 1]) - names)
+            attributes = (set() if without == "attributes" else
+                          words & ((asked | questions[hop - 1]) - names))
             relevance = (4 / rank + affinity(best) + 2 * (title in targets)
                          + len(attributes) + (i == 0))
             line = replace(chunk, sentences=(text,), sentence_ids=(i,))
@@ -90,8 +159,9 @@ def govern(item: offline.QuestionInput, hits: list[Chunk], queries: list[str], o
     def priority(row):
         # Soft discount keeps near duplicates with different dates or entities eligible.
         gain = row.relevance + len(row.uncovered)
-        share = 1 + spent[row.focus] / allowance
-        return row.anchor, gain * (1 - 0.8 * row.overlap) / share
+        share = 1 if without == "share" else 1 + spent[row.focus] / allowance
+        discount = 1 if without == "similarity" else 1 - 0.8 * row.overlap
+        return row.anchor, gain * discount / share
 
     fingerprints = set()
     while pending:
