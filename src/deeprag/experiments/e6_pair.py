@@ -1,9 +1,9 @@
-"""Development-only E6/E6-v2 batches. Planning and scoring never dispatch requests."""
+"""Development E6/E6-v2 batches and the Lite batch runner shared with Mixed."""
 import argparse
 import asyncio
 import json
 import os
-from dataclasses import asdict, replace
+from dataclasses import asdict, astuple, replace
 from pathlib import Path
 
 from deeprag.config import B03_ROOT, SETTINGS
@@ -18,16 +18,21 @@ BATCHES = {f"{prefix}-{mode}": (protocol, f"e6_v2_{mode}")
 WORK = B03_ROOT / "acceptance/e6-v2-pairs"
 
 
-def batch_budget(comparison, count, seconds):
-    """Scale the existing per-trial quotas to the two independent arms."""
+def batch_budget(comparison, count, seconds, *, split="Development", protocol="Distractor"):
+    """Sum the runner's per-trial quotas for exactly the scheduled arms."""
+    from deeprag.multihop.experiment import schedule
     from deeprag.multihop.ledger import Budget, Cap, quota
     from deeprag.multihop.profile import ARMS, PATHS
 
+    arms = schedule(split, protocol, comparison)
+
+    def total(service):
+        rows = [astuple(quota(arm, service)) for arm in arms]
+        return Cap(*(sum(column) * count for column in zip(*rows, strict=True)))
+
     caps = dict.fromkeys(ARMS, Cap(0, 0, 0, 0))
-    arm = quota(comparison, "all").times(count)
-    caps[comparison] = caps[comparison.replace("_v2_", "_")] = arm
-    services = {name: quota(comparison, name).times(2 * count) for name in PATHS}
-    return Budget(arm.times(2), services, caps, seconds)
+    caps.update({arm: quota(arm, "all").times(count) for arm in arms})
+    return Budget(total("all"), {s: total(s) for s in PATHS}, caps, seconds)
 
 
 def _collections(client):
@@ -41,7 +46,7 @@ def _collections(client):
     return names
 
 
-def _cases(inputs, protocol, deployment, lite, encoder, scorer):
+def _cases(inputs, protocol, deployment, lite, encoder, scorer, *, split="Development"):
     import numpy as np
 
     from deeprag.multihop import Resources, Trial, scope_for
@@ -50,7 +55,7 @@ def _cases(inputs, protocol, deployment, lite, encoder, scorer):
     collections = _collections(lite.client)
     cases, resources = [], {}
     for item, chunks in inputs:
-        scope = scope_for("Development", protocol, item.sample_id, chunks)
+        scope = scope_for(split, protocol, item.sample_id, chunks)
         key = scope.identity
         if key not in resources:
             for name in collections.get(key, ()):
@@ -78,20 +83,18 @@ def _run_id(batch):
     return "e6v2-dev100-" + batch
 
 
-def _prepare_or_run(args):
+def prepare_or_run(args, *, split, protocol, comparison, run, work):
     from deeprag.experiments.ledger import exclusive
     from deeprag.multihop.experiment import experiment, frozen_inputs, live_profile, preflight
     from deeprag.retrieval.lite import Lite
 
-    protocol, comparison = BATCHES[args.batch]
     deployment = live_profile(args.embedding_revision, args.rerank_revision)
-    run = _run_id(args.batch)
-    output = WORK / (args.batch + ".json")
+    output = work / (args.batch + ".json")
     if output.exists() or output.is_symlink():
         raise DataError("ALREADY_SEALED_USE_REPLAY")
-    inputs = frozen_inputs("Development", protocol)
+    inputs = frozen_inputs(split, protocol)
     ids = [item.sample_id for item, _ in inputs]
-    budget = batch_budget(comparison, len(ids), args.seconds)
+    budget = batch_budget(comparison, len(ids), args.seconds, split=split, protocol=protocol)
     online = args.action == "run"
     credentials = {}
     if online:
@@ -101,14 +104,16 @@ def _prepare_or_run(args):
             credentials[name] = os.environ.pop(name, "")
     with Lite(outside_repo(args.lite)) as lite:
         cases = _cases(inputs, protocol, deployment, lite,
-                       outside_repo(args.encoder), outside_repo(args.scorer))
+                       outside_repo(args.encoder), outside_repo(args.scorer), split=split)
         params = (run, cases, ids, comparison, budget)
         if not online:
-            binding, _, _ = preflight(*params, deployment=deployment)
-            return dict(batch=args.batch, pairs=len(ids), binding=binding, budget=asdict(budget),
+            binding, _, jobs = preflight(*params, deployment=deployment)
+            size = (dict(samples=len(ids), trials=len(jobs)) if split == "Mixed"
+                    else dict(pairs=len(ids)))
+            return dict(batch=args.batch, **size, binding=binding, budget=asdict(budget),
                         nominal_limit_cny=budget.total.nominal / UNITS)
-        outside_repo(WORK).mkdir(parents=True, exist_ok=True)
-        with exclusive(WORK):
+        outside_repo(work).mkdir(parents=True, exist_ok=True)
+        with exclusive(work):
             if output.exists() or output.is_symlink():
                 raise DataError("ALREADY_SEALED_USE_REPLAY")
             os.environ.update(credentials)
@@ -172,13 +177,15 @@ def _score(checksums):
     return dict(batches=comparisons, usage=totals)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="action", required=True)
+def add_batch_commands(commands, batches, *, lite=None):
     for action in ("plan", "run"):
         cmd = commands.add_parser(action)
-        cmd.add_argument("batch", choices=BATCHES)
-        for flag in ("lite", "encoder", "scorer"):
+        cmd.add_argument("batch", choices=batches)
+        if lite is None:
+            cmd.add_argument("--lite", type=Path, required=True)
+        else:
+            cmd.set_defaults(lite=lite)
+        for flag in ("encoder", "scorer"):
             cmd.add_argument("--" + flag, type=Path, required=True)
         for flag in ("embedding-revision", "rerank-revision"):
             cmd.add_argument("--" + flag, required=True)
@@ -186,6 +193,12 @@ def main():
         if action == "run":
             cmd.add_argument("--approved-binding", required=True)
             cmd.add_argument("--confirmed-free-data", action="store_true", required=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    add_batch_commands(commands, BATCHES)
     score = commands.add_parser("score")
     score.add_argument("checksums", nargs=4, metavar="CHECKSUM", help=", ".join(BATCHES))
     args = parser.parse_args()
@@ -193,7 +206,12 @@ def main():
     for key in tuple(os.environ):
         if key.startswith("LLM_"):
             del os.environ[key]
-    result = _score(args.checksums) if args.action == "score" else _prepare_or_run(args)
+    if args.action == "score":
+        result = _score(args.checksums)
+    else:
+        protocol, comparison = BATCHES[args.batch]
+        result = prepare_or_run(args, split="Development", protocol=protocol, comparison=comparison,
+                                run=_run_id(args.batch), work=WORK)
     print(json.dumps(result))
 
 

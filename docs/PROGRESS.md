@@ -15,4 +15,5 @@
 
 - **历史实测**　[Smoke](RESULTS.md#phase-4-e6-双协议真实-smoke) 120 题次，[Development](RESULTS.md#phase-4-e6-development-三臂对照) 双协议自然与等预算共 1,200 题次。官方 12 项与逐题复算一致。自然组无技术失败，等预算 1 次 503 和 8 次超时均计零、冻结占额且未重发。含恢复共 4,949.5 秒，Qwen 名义上界 ¥1.2366756，实付未核账。
 - **历史三臂结论**　自然组 E6 对 E5 少 32.6% 检索轮数，Qwen Token 仅少 0.2%。Distractor、Pooled 的 Joint F1 分别下降 6.45、8.47 点，95% 配对区间均低于零。等预算分别下降 4.77、0.57 点，区间跨零。四组点估计均低于 E4。标题可见仍会漏证。
-- **下一步**　[Mixed](MIXED.md) 四类 8 题、13 篇文档已通过三臂及双臂 Mock 验证，待真实跨集去重、人工盲审和冻结。共享桥接的独立效果验证、[E5-v2 端到端配对](EVALUATION_PLAN.md#e5-v2-固定两跳配对)待另行授权，A3 沿用 E7 母组协议。Phase 4 尚未全部验收，未进入 Phase 5，Final 保持封存。
+- **Mixed v1**　复用云端跨集去重、AI 辅助人工复核和冻结结果。四类各 2 题，13 篇文档，审核 1 人，未决 0 题。冻结目录为 `/workspace/deeprag-data/acceptance/mixed-v1/frozen/`，公开投影和清单摘要见[输入入口](../src/deeprag/experiments/mixed.py)。已接入三臂及双臂真实评测，Windows 相关离线测试 13 项通过，4 项因 Linux 依赖跳过。未调用真实模型。
+- **下一步**　云端按 [Mixed 命令](MIXED.md)第 1 节用临时 Lite 库和模拟 HTTP 验证首次建库缺凭据时不启动账本、缓存命中时免凭据复用，以及预检、续跑和封存。正式评测待执行，预期两批分别为 24 和 16 题次，按臂保留 8 题。共享桥接的独立效果验证、[E5-v2 端到端配对](EVALUATION_PLAN.md#e5-v2-固定两跳配对)待另行授权，A3 沿用 E7 母组协议。Phase 4 尚未全部验收，未进入 Phase 5，Final 保持封存。

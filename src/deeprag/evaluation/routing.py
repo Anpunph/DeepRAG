@@ -62,6 +62,7 @@ def _detail(row: dict, refs: References) -> dict:
     visible = {(r["title"], r["sent_id"])
                for r in (result.get("packed") or {}).get("mapping", {}).values()}
     detail = dict(sample_id=item["sample_id"], task=label.task, route=route, completed=rounds,
+                  retries=row.get("retries", 0), cache_hits=row.get("hits", 0),
                   failure=row["error"], outcome=_classify(label, route, rounds),
                   expected=label.shortest[0] if label.shortest else None)
     prediction = result.get("prediction", {})
@@ -85,7 +86,8 @@ def _detail(row: dict, refs: References) -> dict:
                 detail["additional_hit"] = bool(missing & second)
         if label.answer is not None:
             key = item["sample_id"]
-            answers = {key: prediction["answer"]} if prediction.get("answer") else {}
+            answers = {key: prediction["answer"]} if (
+                prediction.get("answer") and not prediction.get("error")) else {}
             metrics = diagnose(dict(answer=answers, sp={}), [
                 dict(_id=key, answer=label.answer, supporting_facts=label.facts)])["macro"]
             detail.update(answer_em=bool(metrics["em"]), answer_f1=metrics["f1"])
@@ -107,6 +109,8 @@ def _summary(rows: list[dict]) -> dict:
     rounds = [r["completed"] for r in rows if r["completed"] is not None]
     report = dict(n=len(rows), judged=n, unresolved=len(rows) - n,
                   technical_failures=sum(bool(r["failure"]) for r in rows),
+                  retries=sum(r["retries"] for r in rows), cache_hits=sum(r["cache_hits"] for r in rows),
+                  first_route_accuracy=_rate(sum(matrix[r][r] for r in LIMIT), n),
                   confusion=matrix, acceptable_path=_rate(counts["hit"], n),
                   missed_retrieval=_rate(counts["missed"], needs_retrieval),
                   excess_retrieval=_rate(counts["excess"], n),
@@ -131,7 +135,9 @@ def evaluate(data: dict, references: References) -> dict:
     ids, labels = data["ids"], references.labels
     if not ids or len(ids) != len(labels) or set(ids) != set(labels):
         raise DataError("INCOMPLETE_COHORT")
-    if data["mode"] != "mock" or data["comparison"] not in ARMS:
+    mode = data["mode"]
+    if (mode not in ("mock", "online") or data["comparison"] not in ARMS
+            or mode == "online" and len(ARMS[data["comparison"]]) == 1):
         raise DataError("INVALID_COMPARISON")
     groups = {arm: {} for arm in ARMS[data["comparison"]]}
     subjects = {}
@@ -139,6 +145,10 @@ def evaluate(data: dict, references: References) -> dict:
         trial = row["trial"]
         arm, item, scope = trial["arm"], trial["item"], trial["scope"]
         key = item["sample_id"]
+        if mode == "online" and (trial.get("backend") != "lite" or trial.get("meter") != "pinned"):
+            raise DataError("INVALID_COMPARISON")
+        if row["result"] is not None and row["result"]["prediction"].get("mode", "mock") != mode:
+            raise DataError("INVALID_COMPARISON")
         if (set(item) != {"sample_id", "question"} or key != identity(item["question"])
                 or scope != dict(split="Mixed", protocol="Mixed", owner=key, catalog=references.catalog)):
             raise DataError("WRONG_SCOPE")
@@ -154,15 +164,22 @@ def evaluate(data: dict, references: References) -> dict:
         rows = [group[key] for key in ids]
         tasks = {task: _summary([r for r in rows if r["task"] == task]) for task in TASKS}
         arms[arm] = dict(**_summary(rows), by_task=tasks, rows=rows)
-    report = dict(protocol="Mixed", mode="mock", comparison=data["comparison"], arms=arms)
-    if data["comparison"] == "e6_v2_natural":
-        # Both arms were aligned above. Technical failures are misses, unresolved labels stay out.
+    report = dict(protocol="Mixed", mode=mode, comparison=data["comparison"], arms=arms)
+    # IDs were aligned above. Technical failures are misses, unresolved labels stay out.
+    def compare(base, revised):
         def hits(arm):
-            return [dict(acceptable_path=int(r["outcome"] == "hit")) for r in arms[arm]["rows"]
-                    if r["expected"] is not None]
+            return [dict(acceptable_path=int(r["outcome"] == "hit"),
+                         first_route_accuracy=int(r["route"] == r["expected"]))
+                    for r in arms[arm]["rows"] if r["expected"] is not None]
 
-        base, revised = map(hits, ARMS[data["comparison"]])
-        report["paired"] = paired_means(base, revised) if base else dict(n=0, metrics={})
+        left, right = hits(base), hits(revised)
+        return paired_means(left, right) if left else dict(n=0, metrics={})
+
+    if data["comparison"] == "e6_v2_natural":
+        report["paired"] = compare("e6_natural", "e6_v2_natural")
+    elif data["comparison"] == "adaptive_natural":
+        report["paired"] = dict(e6_minus_e4=compare("e4_natural", "e6_natural"),
+                                e6_minus_e5=compare("e5_natural", "e6_natural"))
     return report
 
 
@@ -172,16 +189,19 @@ def load_report(path: Path, checksum: str, refs: References) -> dict:
         data = json.loads(outside_repo(path).read_bytes())
         if digest(data) != checksum:
             raise DataError("ARTIFACT_MISMATCH")
+        if data["mode"] == "online" and data["profile"]["mode"] != "online":
+            raise DataError("INVALID_COMPARISON")
         for row in data["samples"]:
             costs = row["costs"]
-            if (costs.keys() != set(SERVICES) or any(
-                    c.keys() != set(USAGE) or any(type(v) is not int or v < 0 for v in c.values())
-                    for c in costs.values())):
+            counts = (row.get("hits", 0), row.get("retries", 0))
+            if (costs.keys() != set(SERVICES) or any(type(v) is not int or v < 0 for v in counts)
+                    or any(c.keys() != set(USAGE) or any(type(v) is not int or v < 0 for v in c.values())
+                           for c in costs.values())):
                 raise DataError("INVALID_USAGE")
             result = row["result"]
             if result is None:
                 continue
-            if result["prediction"]["mode"] != "mock":
+            if "mode" not in result["prediction"]:
                 raise DataError("INVALID_COMPARISON")
             retrieved = set()
             for i, trace in enumerate(result["traces"], 1):

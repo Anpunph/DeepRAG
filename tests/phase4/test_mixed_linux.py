@@ -64,3 +64,96 @@ def test_mixed_mock_arms_and_offline_readback(tmp_path, monkeypatch, comparison)
     else:
         assert arms["e4_natural"]["rounds"]["histogram"]["1"] == len(ids)
         assert arms["e5_natural"]["confusion"]["direct"]["multi"] == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Milvus Lite, fcntl and pinned tokenizers on Linux")
+def test_live_batches_with_offline_transport(tmp_path, monkeypatch, real_root):
+    from types import SimpleNamespace
+
+    import httpx
+    import numpy as np
+
+    from deeprag.data.contracts import canonical
+    from deeprag.data.mixed_freeze import review_form
+    from deeprag.experiments import mixed, mixed_live
+    from deeprag.generation import transport
+    from deeprag.multihop import Bundle, experiment, ledger
+
+    work = tmp_path / "live"
+    monkeypatch.setattr(mixed, "FROZEN", tmp_path)
+    monkeypatch.setattr(mixed_live, "WORK", work)
+    monkeypatch.setattr(ledger, "REGISTRY", tmp_path / "registry")
+    (tmp_path / "visible.json").write_bytes(canonical(review_form()["visible"]))
+    inputs = mixed.live_inputs()
+    calls = []
+    mock = mock_transport()
+
+    def documents(request):
+        data = json.loads(request.content)
+        assert data["input"] == [c.text for c in inputs[0][1]]
+        calls.append("documents")
+        vectors = np.eye(len(data["input"]), 1024).tolist()
+        return httpx.Response(200, json=dict(model=data["model"], usage={"total_tokens": 60},
+                                            data=[dict(index=i, embedding=v) for i, v in enumerate(vectors)]))
+
+    async def send(self, request, **kwargs):
+        assert request.headers.pop("Authorization") == "Bearer fixture"
+        calls.append(request.url.path)
+        return await mock.handle_async_request(request)
+
+    monkeypatch.setattr(transport, "_pool", lambda *a, **kw: httpx.MockTransport(documents))
+    monkeypatch.setattr(experiment, "_key", lambda service: "fixture")
+    monkeypatch.setattr(experiment._LiveClient, "send", send)
+    assets = real_root / "acceptance"
+    args = SimpleNamespace(action="plan-index", lite=work, embedding_revision="enc", rerank_revision="rank",
+                           encoder=assets / "p201-1uBAJHD4/tokenizer.json",
+                           scorer=assets / "p204-tJRCwI9G/tokenizer.json",
+                           seconds=900, confirmed_free_data=True)
+    assert mixed_live._index(args)["requests"] == 1 and not calls
+    args.action = "index"
+    with monkeypatch.context() as m:
+        def missing_key(service):
+            raise DataError("INVALID_CREDENTIAL")
+
+        m.setattr(experiment, "_key", missing_key)
+        with pytest.raises(DataError, match="INVALID_CREDENTIAL"):
+            mixed_live._index(args)
+        assert not (work / "started").exists() and not (work / "vectors.sqlite").exists()
+    built = mixed_live._index(args)
+    with monkeypatch.context() as m:
+        m.setattr(experiment, "_key", pytest.fail)
+        assert built["tokens"] == 60 and mixed_live._index(args) == built
+    assert calls == ["documents"]
+
+    for comparison, trials, pairs in (("adaptive_natural", 24, 4000), ("e6_v2_natural", 16, 3200)):
+        args.batch, args.action = comparison, "plan"
+        params = dict(split="Mixed", protocol="Mixed", comparison=comparison,
+                      run=mixed_live._run_id(comparison), work=work)
+        before = len(calls)
+        plan = mixed_live.prepare_or_run(args, **params)
+        assert plan["budget"]["total"]["pairs"] == pairs
+        args.action, args.approved_binding = "run", "0" * 64
+        with pytest.raises(DataError, match="ONLINE_NOT_AUTHORIZED"):
+            mixed_live.prepare_or_run(args, **params)
+        assert len(calls) == before
+        args.approved_binding = plan["binding"]
+        if comparison == "adaptive_natural":
+            # Simulate a local interruption after all sample journals settled, before export.
+            with monkeypatch.context() as m:
+                def interrupt(self, path):
+                    raise InterruptedError
+
+                m.setattr(Bundle, "save", interrupt)
+                with pytest.raises(InterruptedError):
+                    mixed_live.prepare_or_run(args, **params)
+            settled = len(calls)
+        sealed = mixed_live.prepare_or_run(args, **params)
+        if comparison == "adaptive_natural":
+            assert len(calls) == settled
+        assert len(calls) > before
+        report = load_report(work / (comparison + ".json"), sealed["checksum"], synthetic()[1])
+        assert report["mode"] == "online" and sum(a["n"] for a in report["arms"].values()) == trials
+        assert not any(a["technical_failures"] for a in report["arms"].values())
+        assert report["arms"]["e6_natural"]["transform_exact"]["count"] == 2
+        with pytest.raises(DataError, match="ALREADY_SEALED_USE_REPLAY"):
+            mixed_live.prepare_or_run(args, **params)

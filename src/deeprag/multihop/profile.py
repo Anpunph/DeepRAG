@@ -163,7 +163,7 @@ class Trial:
         if (type(self.item) is not QuestionInput or type(self.scope) is not Scope
                 or self.meter not in ("synthetic", "pinned")
                 or self.backend not in ("exact", "lite") or not p.accepts(self.arm)
-                or self.scope.protocol == "Mixed" and p.version != "p306-mock-v1"):
+                or self.scope.protocol == "Mixed" and p.version not in ("p306-mock-v1", "p306-live-v1")):
             raise DataError("INVALID_TRIAL")
         PlanRequest(self.item.question)
         if (scope_for(self.scope.split, self.scope.protocol, self.item.sample_id, index.chunks)

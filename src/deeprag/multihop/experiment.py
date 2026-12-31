@@ -62,6 +62,11 @@ def schedule(split: str, protocol: str, comparison: str) -> tuple[str, ...]:
 
 def frozen_inputs(split: str, protocol: str) -> list[tuple[QuestionInput, tuple[Chunk, ...]]]:
     """Trusted builder only. Keep labels and reverse mappings out of inference."""
+    if (split, protocol) == ("Mixed", "Mixed"):
+        from deeprag.experiments.mixed import live_inputs
+
+        return list(live_inputs())
+
     from deeprag.experiments.dense_inputs import E1, SOURCE
     from deeprag.experiments.retrieval import load_run
 
@@ -87,12 +92,15 @@ def preflight(run_id: str, cases: list[tuple[Trial, Resources]], ids: list[str],
         raise DataError("INVALID_BUDGET")
     p = deployment or replace(profile(), version="p306-mock-v1")
     if deployment is not None:
-        if scope.protocol == "Mixed" or len(arms) == 1:
+        if len(arms) == 1 or (scope.protocol == "Mixed" and cases[0][0].backend != "lite"):
             raise DataError("MOCK_REQUIRED")
         if (p != live_profile(p.embedding_revision, p.rerank_revision)
-                or len(ids) != {"Smoke": 20, "Development": 100}[scope.split]):
+                or scope.split == "Smoke" and len(ids) != 20
+                or scope.split == "Development" and len(ids) != 100):
             raise DataError("LIVE_COHORT")
         frozen = frozen_inputs(scope.split, scope.protocol)
+        if len(ids) != len(frozen):
+            raise DataError("INCOMPLETE_COHORT")
         for (item, chunks), (trial, _) in zip(frozen, cases, strict=True):
             expected = scope_for(scope.split, scope.protocol, item.sample_id, chunks)
             if trial.item != item or trial.scope != expected:
