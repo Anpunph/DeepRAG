@@ -7,7 +7,9 @@ from deeprag.data.mixed import PATHS, TASKS, Label, References, identity
 
 from .paired import ratio
 
-ARMS = {"e6": ("e6_natural",), "adaptive_natural": ("e4_natural", "e5_natural", "e6_natural")}
+ARMS = {"e6": ("e6_natural",), "e6_v2": ("e6_v2_natural",),
+        "e6_v2_natural": ("e6_natural", "e6_v2_natural"),
+        "adaptive_natural": ("e4_natural", "e5_natural", "e6_natural")}
 FIXED = {"e4_natural": "single", "e5_natural": "multi"}
 LIMIT = {"direct": 0, "single": 1, "multi": 2}
 

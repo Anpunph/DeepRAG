@@ -22,7 +22,7 @@ v0.3 前置。P3-01～05 计划、约束、桥接、动态检索、跨轮融合�
 
 ## Phase 4 自适应检索 · v0.3
 
-[E6 StateGraph](DESIGN.md#自适应检索与反馈) 已合并。已完成[双协议 Smoke](RESULTS.md#phase-4-e6-双协议真实-smoke) 和 [Development 自然与等预算三臂对照](RESULTS.md#phase-4-e6-development-三臂对照)。自然组节省检索但 Joint F1 下降，等预算组保留 9 次技术失败。[独立路由混合集与评分](EVALUATION_PLAN.md#5-两套独立挑战集与可靠性)已通过合成单测。待云端 Linux 集成、跨集合去重、人工审核、冻结及正式错路由评估。A3 随 E7 母组按[既有方案](EVALUATION_PLAN.md)执行。
+[E6 StateGraph](DESIGN.md#自适应检索与反馈) 已合并。已完成[双协议 Smoke](RESULTS.md#phase-4-e6-双协议真实-smoke) 和 [Development 自然与等预算三臂对照](RESULTS.md#phase-4-e6-development-三臂对照)。自然组节省检索但 Joint F1 下降，等预算组保留 9 次技术失败。[E6-v2 离线回放](RESULTS.md#e6-v2-离线回放)已完成，待人工审核与[真实配对授权](EVALUATION_PLAN.md#e6-v2-自适应配对)。[独立路由混合集与评分](EVALUATION_PLAN.md#5-两套独立挑战集与可靠性)已通过合成单测与两题 Linux 模拟配对。待完整八题集成、跨集合去重、人工审核、冻结及正式错路由评估。A3 随 E7 母组按[既有方案](EVALUATION_PLAN.md)执行。
 
 ## Phase 5 上下文与证据验证 · v0.4
 

@@ -122,13 +122,16 @@ def _arm(rows, references, scorer, raw):
     costs = {s: {k: sum(r["costs"][s][k] for r in rows) for k in values}
              for s, values in rows[0]["costs"].items()}
     latency = sorted(r["seconds"] for r in rows)
+    skipped = sum(x["route_reason"] == "SINGLE_LOOKUP" for x in details)
     return dict(n=len(rows), official=original, rows=details, costs=costs,
                 cache_hits=sum(r["hits"] for r in rows), retries=sum(r["retries"] for r in rows),
                 technical_failures=sum(bool(x["failure"]) for x in details),
                 logical_pairs=sum(x["logical_pairs"] for x in rows),
                 candidates=sum(x["candidates"] for x in rows),
+                planning_skipped=skipped,
                 plan_valid_rate=ratio(sum(x["plan_valid"] is True for x in details),
-                                      len(rows) if rows[0]["trial"]["arm"].startswith(("e5", "e6")) else 0),
+                                      len(rows) - skipped
+                                      if rows[0]["trial"]["arm"].startswith(("e5", "e6")) else 0),
                 bridge_fill_rate=ratio(sum(x["binding"] == "found" and x["plan_valid"] is True
                                            for x in details),
                                       sum((r["result"] or {}).get("plan_valid") is True
@@ -184,7 +187,7 @@ def evaluate(bundle: Bundle, references: list[dict], scorer: Path) -> dict:
             for name, group in groups.items()}
     report = dict(run=data["run"], mode=data["mode"], protocol=first["protocol"],
                   split=first["split"], arms=arms, **_compare(arms, *names[:2]))
-    if names[-1] in ADAPTIVE:
+    if len(names) == 3 and names[-1] in ADAPTIVE:
         report["e6_minus_e4"] = _compare(arms, names[0], names[2])
         report["e6_minus_e5"] = _compare(arms, names[1], names[2])
     if "e5_raw" in arms:

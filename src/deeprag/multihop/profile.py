@@ -16,7 +16,8 @@ from deeprag.retrieval.dense import BACKEND, DenseIndex, matrix, sha
 
 ARMS = ("e4_natural", "e5_natural", "e4_equal", "e5_equal")
 E5_V2 = ("e5_v2_natural", "e5_v2_equal")
-ADAPTIVE = ("e6_natural", "e6_equal")
+E6_V2 = ("e6_v2_natural", "e6_v2_equal")
+ADAPTIVE = ("e6_natural", "e6_equal", *E6_V2)
 SERVICES = {"plan": "llm", "bridge": "llm", "answer": "llm",
             "embed": "embedding", "rerank": "reranker"}
 PATHS = {"llm": "/chat/completions", "embedding": "/embeddings", "reranker": "/rerank"}

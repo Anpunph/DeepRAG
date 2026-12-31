@@ -36,7 +36,7 @@ class Cap:
 
 def quota(arm: str, service: str) -> Cap:
     # Equal-budget arms receive identical limits. Stage gates still forbid borrowing.
-    pairs = 200 if arm in ("e5_natural", "e5_raw", "e6_natural", "e5_v2_natural") else 100
+    pairs = 200 if arm in ("e5_natural", "e5_raw", "e6_natural", "e5_v2_natural", "e6_v2_natural") else 100
     return {"llm": Cap(6, 23612, 0, 248404000),
             "embedding": Cap(4, 596, 0, 0),
             "reranker": Cap(4, 512 * pairs, pairs, 0),
