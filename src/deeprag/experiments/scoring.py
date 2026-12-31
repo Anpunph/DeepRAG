@@ -9,7 +9,7 @@ from deeprag.config import SETTINGS
 from deeprag.data.build import frozen_path
 from deeprag.data.contracts import DataError, digest, write_json
 from deeprag.evaluation.hotpot import FIELDS, TOLERANCE, diagnose, execute, export
-from deeprag.evaluation.retrieval import reference, score_queries
+from deeprag.evaluation.retrieval import original_documents, reference, score_queries
 
 from .ledger import Ledger, publish, read_json
 from .retrieval import _encode
@@ -24,17 +24,9 @@ def _labels(inputs: dict, refs: list, documents: list) -> dict:
         key = ref["sample_id"]
         q = inputs["queries"][key]
         v = q["scope"]
-        originals = {}
-        needed = {title for title, _ in ref["gold"]["supporting_facts"]}
-        for position, projection in enumerate(ref["document_ids"]):
-            doc = projections[projection]
-            title = doc["document_title"]
-            if title in needed:
-                originals[title] = {"position": position,
-                                    "sentences": [x["text"] for x in doc["sentences"]]}
         labels[key] = {"sample_id": key, "question": q["question"], "origin": ref["origin"],
                        "corpus_version": v, "facts": ref["gold"]["supporting_facts"],
-                       "originals": originals}
+                       "originals": original_documents(ref, projections)}
     return labels
 
 

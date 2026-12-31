@@ -4,6 +4,7 @@ import sys
 import pytest
 
 from deeprag.data.contracts import DataError, canonical, digest
+from deeprag.data.models import Document
 from deeprag.evaluation.e6_pair import summarize, usage
 from deeprag.experiments.e6_pair import BATCHES, _cases, _collections, _development_refs, batch_budget
 from deeprag.generation.budget import UNITS
@@ -13,12 +14,22 @@ def test_development_refs_verify_answers_against_pinned_manifest(tmp_path):
     view = "private/Development/evaluation.json"
     path = tmp_path / view
     path.parent.mkdir(parents=True)
-    refs = [{"sample_id": "a", "gold": {"answer": "before"}}]
-    manifest = {"files": {view: digest(refs)}}
+    docs = "visible/Development/documents.json"
+    documents = [Document("A", ("Text",)).visible()]
+    (tmp_path / docs).parent.mkdir(parents=True)
+    (tmp_path / docs).write_bytes(canonical(documents))
+    refs = [dict(sample_id="a", document_ids=[documents[0]["document_id"]],
+                 gold=dict(answer="before", supporting_facts=[["A", 0]]))]
+    manifest = {"files": {view: digest(refs), docs: digest(documents)}}
     pinned = digest(manifest)
     (tmp_path / "manifest.json").write_bytes(canonical(manifest))
     path.write_bytes(canonical(refs))
-    assert _development_refs(tmp_path, pinned) == refs
+    row, = _development_refs(tmp_path, pinned)
+    assert row.pop("support")[0][1:] == (0, "Text") and row == refs[0]
+    (tmp_path / docs).write_bytes(canonical([]))
+    with pytest.raises(DataError, match="CORRUPT_ARTIFACT"):
+        _development_refs(tmp_path, pinned)
+    (tmp_path / docs).write_bytes(canonical(documents))
 
     refs[0]["gold"]["answer"] = "after"
     path.write_bytes(canonical(refs))

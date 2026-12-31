@@ -133,11 +133,14 @@ def prepare_or_run(args, *, split, protocol, comparison, run, work):
 
 
 def _development_refs(root: Path, manifest_digest: str):
+    from deeprag.evaluation.evidence import bind_sources
     from deeprag.experiments.retrieval import _read
 
     manifest = _read(root, "manifest.json", manifest_digest)
     view = "private/Development/evaluation.json"
-    return _read(root, view, manifest["files"][view])
+    docs = "visible/Development/documents.json"
+    return bind_sources(_read(root, view, manifest["files"][view]),
+                        _read(root, docs, manifest["files"][docs]))
 
 
 def _score(checksums):

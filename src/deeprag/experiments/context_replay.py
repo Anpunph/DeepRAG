@@ -7,6 +7,7 @@ from statistics import mean
 
 from deeprag.config import B03_ROOT, SETTINGS
 from deeprag.data.contracts import DataError, digest, outside_repo
+from deeprag.evaluation.evidence import mapped_keys, sentence_map, support_keys
 from deeprag.generation import context, offline
 from deeprag.query.constraints import normalize
 from deeprag.retrieval.chunks import Chunk
@@ -14,6 +15,7 @@ from deeprag.retrieval.chunks import Chunk
 from .e6_pair import BATCHES, WORK, _development_refs
 
 FACTORS = ("share", "attributes", "similarity")
+OUTPUT = "coverage-v2-diagnostics"
 
 
 def replay(result):
@@ -24,7 +26,8 @@ def replay(result):
     chunks = {cid: row for t in traces for cid, row in t["chunks"].items()}
     hits = [Chunk.parse(chunks[k]) for k in ranking["order"][:SETTINGS.retrieval.top_k]]
     leaders = tuple(t["reranked"][0][0] for t in traces if t["reranked"])
-    old = offline.pack(item, hits, fits=context.fits,
+    audit = dict(token_skips=set())
+    old = offline.pack(item, hits, fits=context.fits, token_skips=audit["token_skips"],
                        leaders=leaders if len(set(leaders)) > 1 else ())
     if digest(asdict(old)) != digest(result["packed"]):
         raise DataError("HISTORICAL_PACK_DRIFT")
@@ -34,41 +37,78 @@ def replay(result):
     queries = [t["query"] for t in traces]
     variants = {factor: context.govern(item, hits, queries, ranking["origins"],
                                        without=factor, **hints) for factor in (None, *FACTORS)}
-    return hits, old, context.refine(item, hits, old, **hints), variants
+    new = context.refine(item, hits, old, diagnostics=audit, **hints)
+    return hits, old, new, variants, audit
 
 
-def measure(hits, old, new, variants, traces, reference):
-    gold = set(map(tuple, reference["gold"]["supporting_facts"]))
-    if not gold:
-        raise DataError("NO_REFERENCE")
-    texts = {(c.document_title, i): text for c in hits
-             for i, text in zip(c.sentence_ids, c.sentences, strict=True)}
-    ranks = {(c.document_title, i): rank for rank, c in enumerate(hits, 1)
-             for i in c.sentence_ids}
+def _repairs(hits, old, audit, gold, before, lost, ranks):
+    """Join labels only after selection. Probe each miss against the unchanged old pack."""
+    protected, trials = audit["protected"], audit["trials"]
+    result = dict(protection=[dict(fact=k, reasons=v) for k, v in protected.items()],
+                  trials=[dict(fact=k, **v) for k, v in trials.items()])
+    if not lost:
+        return result
+    cost = context.grouped_cost(hits, old.request, audit["bound"])
+
+    def fits(keys):
+        chars, bound = cost(keys)
+        return chars <= old.stats["budget"] and bound <= SETTINGS.llm.max_input_tokens
+
+    if gold <= ranks.keys():
+        result["gold_fits"] = fits(gold) and all(x["reason"] != "EMPTY" for x in lost)
+    for entry in lost:
+        k = entry["fact"]
+        entry["rank"] = ranks[k]
+        if entry["reason"] == "EMPTY":
+            entry["opportunity"] = "empty"
+            continue
+        trial = trials[k]
+        entry.update(kind=trial["kind"], outcome=trial["outcome"])
+        wanted = before | {k}
+        if fits(wanted):
+            entry["opportunity"] = "append"
+            continue
+        # Only count exchanges that preserve every already visible supporting sentence.
+        options = [tail for tail in sorted(before - gold) if fits(wanted - {tail})]
+        entry["fitting_tails"] = options
+        if any(not protected[tail] for tail in options):
+            entry["opportunity"] = "eligible" if trial["initial_eligible"] else "ineligible"
+        elif options:
+            entry["opportunity"] = "protected_only"
+        else:
+            entry["opportunity"] = "budget" if before - gold else "no_non_gold"
+    return result
+
+
+def measure(hits, old, new, variants, audit, traces, reference):
+    texts = sentence_map(hits)
+    gold = support_keys(reference, texts)
+    catalog = {c.chunk_id: c for c in hits}
+    titles = {c.document_id: c.document_title for c in hits}
+    ranks = {}
+    for rank, c in enumerate(hits, 1):
+        for i in c.sentence_ids:
+            ranks.setdefault((c.document_id, i), rank)
     found = gold & texts.keys()
     pools = []
     for trace in traces:
         ids = {cid for cid, _ in trace["reranked"][:10]}
-        pools.append(found & {(c.document_title, i) for c in hits if c.chunk_id in ids
+        pools.append(found & {(c.document_id, i) for c in hits if c.chunk_id in ids
                               for i in c.sentence_ids})
     # Only count distinct contributions, never credit a shared hit twice.
     unique = [pools[0] - pools[1], pools[1] - pools[0]] if len(pools) == 2 else []
 
-    def visible_keys(packed):
-        return {(r["title"], r["sent_id"]) for r in packed.mapping.values()}
-
-    def metrics(packed):
-        visible = visible_keys(packed)
+    def metrics(packed, visible, bound, token_skips=()):
         kept = gold.intersection(visible)
-        reasons = {(s["title"], s["sent_id"]): s["reason"] for s in packed.stats["skipped"]}
+        reasons = {(s["document_id"], s["sent_id"]): s["reason"] for s in packed.stats["skipped"]}
+        reasons.update(dict.fromkeys(token_skips, "TOKEN_BOUND"))
         if not kept <= found or not found - kept <= reasons.keys():
             raise DataError("EVIDENCE_CONSERVATION")
         used = packed.stats["used"]
         body = sum(len(texts[k]) for k in visible)
         markers = sum(len(token) + 4 for token in packed.mapping)
         headings = used - body - markers
-        repeated = headings - sum(len(t) + 3 for t in {t for t, _ in visible})
-        bound = context.input_tokens(packed.request)
+        repeated = headings - sum(len(titles[d]) + 3 for d in {d for d, _ in visible})
         if used > SETTINGS.context.budget or bound > SETTINGS.llm.max_input_tokens:
             raise DataError("OVER_BUDGET")
         return dict(complete=kept == gold, retained=len(kept), facts=sorted(kept),
@@ -83,14 +123,24 @@ def measure(hits, old, new, variants, traces, reference):
                     lines=len(visible), used=used, input_bound=bound)
 
     v1 = variants[None]
-    added = visible_keys(v1) - visible_keys(old)
-    lost = gold & (visible_keys(old) - visible_keys(v1))
+    before = mapped_keys(old.mapping, catalog)
+    after = mapped_keys(new.mapping, catalog)
+    selected = mapped_keys(v1.mapping, catalog)
+    added = selected - before
+    lost = gold & (before - selected)
+    historical = metrics(old, before, audit["bound"], audit["token_skips"])
+    blocked = {k for k, t in audit["trials"].items() if t["direct"] == "TOKEN_BOUND" and k not in after}
+    repairs = _repairs(hits, old, audit, gold, before, historical["lost"], ranks)
+    official = set(map(tuple, reference["gold"]["supporting_facts"]))
+    collisions = {k for k in texts if (titles[k[0]], k[1]) in official and k not in gold}
     return dict(gold=len(gold), top=len(found), outside=len(gold - found),
                 per_hop=[len(p) for p in pools],
-                historical=metrics(old), v1=metrics(v1), simulated=metrics(new),
+                historical=historical, v1=metrics(v1, selected, v1.stats["input_bound"]),
+                simulated=metrics(new, after, audit.get("new_bound", audit["bound"]), blocked),
+                repairs=repairs, version_collisions=sorted(collisions),
                 later_rank=any(ranks[a] > ranks[b] for a in added for b in lost),
-                without={k: gold <= visible_keys(variants[k]) for k in FACTORS},
-                changed=visible_keys(old) != visible_keys(new),
+                without={k: gold <= mapped_keys(variants[k].mapping, catalog) for k in FACTORS},
+                changed=before != after,
                 mapping=new.mapping, skipped=new.stats["skipped"])
 
 
@@ -128,6 +178,29 @@ def batch_rows(data, batch, refs):
             row.update(measure(*replay(result), result["traces"], ref))
         rows.append(row)
     return rows
+
+
+def _repair_summary(pairs, losses):
+    trials = [trial for row in pairs for trial in row["repairs"]["trials"]]
+    attempts = [reason for trial in trials for _, reason in trial["attempts"]]
+    protection = [p["reasons"] for r in pairs for p in r["repairs"]["protection"]]
+    missed = [x for r in losses for x in r["historical"]["lost"]]
+    single = [r["historical"]["lost"][0] for r in losses if len(r["historical"]["lost"]) == 1]
+    return dict(
+        candidates=dict(Counter(t["kind"] for t in trials)),
+        outcomes=dict(Counter(t["outcome"] for t in trials)),
+        direct_limits=dict(Counter(t["direct"] for t in trials if t["direct"])),
+        protected=sum(bool(p) for p in protection), removable=protection.count([]),
+        protections=dict(Counter(reason for p in protection for reason in p)),
+        attempted_rows=sum(any(t["attempts"] for t in r["repairs"]["trials"]) for r in pairs),
+        attempts=len(attempts), swap_limits=dict(Counter(reason for reason in attempts if reason)),
+        missed_rows=len(losses), missed_lines=len(missed),
+        historical_limits=dict(Counter(x["reason"] for x in missed)),
+        missed_kinds=dict(Counter(x.get("kind", "empty") for x in missed)),
+        missed_outcomes=dict(Counter(x.get("outcome", "empty") for x in missed)),
+        gold_fits=sum(r["repairs"]["gold_fits"] for r in losses),
+        opportunities=dict(Counter(x["opportunity"] for x in missed)),
+        single_gap_rows=dict(Counter(x["opportunity"] for x in single)))
 
 
 def summarize(rows):
@@ -171,6 +244,8 @@ def summarize(rows):
     degraded = sum(not r["simulated"]["complete"] for r in complete)
     return dict(n=len(rows), paired=len(pairs), unavailable=dict(missing),
                 outside=sum(r["outside"] for r in pairs),
+                version_collision_rows=sum(bool(r["version_collisions"]) for r in pairs),
+                repairs=_repair_summary(pairs, losses),
                 top_complete=sum(r["top"] == r["gold"] for r in pairs),
                 historical=arm("historical"), simulated=arm("simulated"), v1=arm("v1"),
                 v1_recovered=sum(r["v1"]["complete"] for r in losses),
@@ -203,7 +278,7 @@ def main():
         all_rows.extend(rows)
     summary = dict(policy=context.LOCAL, budget=SETTINGS.context.budget,
                    token_limit=SETTINGS.llm.max_input_tokens, batches=batches, total=summarize(all_rows))
-    publish(WORK / context.LOCAL, {**files, "summary.json": summary})
+    publish(WORK / OUTPUT, {**files, "summary.json": summary})
     print(json.dumps(summary, sort_keys=True))
 
 

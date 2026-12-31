@@ -1,27 +1,29 @@
 """P3-07. Offline, fixed-denominator evaluation of a single protocol and comparison."""
+from __future__ import annotations
+
 import math
 from collections import Counter
 from pathlib import Path
 from statistics import fmean
+from typing import TYPE_CHECKING
 
 from deeprag.data.contracts import DataError
 from deeprag.generation.budget import UNITS
-from deeprag.multihop.experiment import schedule
-from deeprag.multihop.profile import ADAPTIVE
-from deeprag.multihop.runner import Bundle
 from deeprag.retrieval.chunks import Chunk
 
 from . import hotpot
-from .paired import paired_means, ratio
+from .evidence import mapped_keys, sentence_map, support_keys
+from .paired import _covered, paired_means, ratio
+
+if TYPE_CHECKING:
+    from deeprag.multihop.runner import Bundle
 
 
 def evidence(result, catalog, reference):
-    gold = set(map(tuple, reference["gold"]["supporting_facts"]))
-    if not gold:
-        raise DataError("NO_REFERENCE")
+    gold = support_keys(reference, sentence_map(catalog.values()))
 
     def found(ids):
-        return gold & {(catalog[k].document_title, i) for k in ids for i in catalog[k].sentence_ids}
+        return gold & _covered(catalog, ids)
 
     seen, previous, hops = set(), set(), []
     for trace in result.get("traces", []):
@@ -34,8 +36,7 @@ def evidence(result, catalog, reference):
         previous = pool
     order = result.get("ranking", {}).get("order", [])
     top = found(order[:10])
-    visible = gold & {(r["title"], r["sent_id"])
-                      for r in result.get("packed", {}).get("mapping", {}).values()}
+    visible = gold & mapped_keys(result.get("packed", {}).get("mapping", {}), catalog)
     if not visible <= top <= seen:
         raise DataError("EVIDENCE_CONSERVATION")
     rank = None
@@ -78,6 +79,8 @@ def _reason(row, ev, raw):
 
 
 def _arm(rows, references, scorer, raw):
+    from deeprag.multihop.profile import ADAPTIVE
+
     catalogs, maps, predictions, details = {}, {}, [], []
     for row, ref in zip(rows, references, strict=True):
         key = ref["sample_id"]
@@ -162,6 +165,9 @@ def _compare(arms, left, right):
 
 
 def evaluate(bundle: Bundle, references: list[dict], scorer: Path) -> dict:
+    from deeprag.multihop.experiment import schedule
+    from deeprag.multihop.profile import ADAPTIVE
+
     bundle.verify()
     data = bundle.data
     ids = [r["sample_id"] for r in references]

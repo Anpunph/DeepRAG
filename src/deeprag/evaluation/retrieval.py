@@ -23,16 +23,37 @@ class Reference:
     chunks: frozenset[str]
 
 
+def original_documents(row: dict, projections: dict) -> dict:
+    """Resolve titles only within the question's frozen source projections."""
+    originals = {}
+    needed = {title for title, _ in row["gold"]["supporting_facts"]}
+    for position, projection in enumerate(row["document_ids"]):
+        if projection not in projections:
+            raise DataError("SOURCE_MISMATCH")
+        doc = projections[projection]
+        title = doc["document_title"]
+        if title not in needed:
+            continue
+        if title in originals:
+            raise DataError("AMBIGUOUS_TITLE")
+        originals[title] = dict(position=position, sentences=[s["text"] for s in doc["sentences"]])
+    return originals
+
+
+def resolve_fact(originals: dict, title: str, i: int) -> tuple[str, tuple[str, ...]]:
+    doc = originals.get(title)
+    if doc is None or type(i) is not int or not 0 <= i < len(doc["sentences"]):
+        raise DataError("UNALIGNED_GOLD")
+    sentences = tuple(doc["sentences"])
+    return document_id(title, sentences), sentences
+
+
 def reference(row: dict, aliases: dict, overlap: int = SETTINGS.chunking.overlap) -> Reference:
     """Resolve original facts against reference paragraphs before consulting rankings."""
     gold, relevant = set(), set()
     for title, i in row["facts"]:
-        doc = row["originals"].get(title)
-        if doc is None or type(i) is not int or not 0 <= i < len(doc["sentences"]):
-            raise DataError("UNALIGNED_GOLD")
-        sentences = tuple(doc["sentences"])
-        key = document_id(title, sentences)
-        source = {"sample_id": row["sample_id"], "position": doc["position"],
+        key, sentences = resolve_fact(row["originals"], title, i)
+        source = {"sample_id": row["sample_id"], "position": row["originals"][title]["position"],
                   "origin": row["origin"],
                   "projection_id": digest({"document_title": title, "sentences": sentences})}
         if source not in aliases.get(key, []):
