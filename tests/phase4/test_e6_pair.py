@@ -1,15 +1,34 @@
 """No live services, data assets or index creation."""
 import sys
-from types import SimpleNamespace
 
 import pytest
 
-from deeprag.data.contracts import DataError, digest
+from deeprag.data.contracts import DataError, canonical, digest
 from deeprag.evaluation.e6_pair import summarize, usage
-from deeprag.experiments.e6_pair import (
-    BATCHES, _arm_nominal, _cases, _check_batch, _run_id, _versions, batch_budget,
-)
+from deeprag.experiments.e6_pair import BATCHES, _cases, _collections, _development_refs, batch_budget
 from deeprag.generation.budget import UNITS
+
+
+def test_development_refs_verify_answers_against_pinned_manifest(tmp_path):
+    view = "private/Development/evaluation.json"
+    path = tmp_path / view
+    path.parent.mkdir(parents=True)
+    refs = [{"sample_id": "a", "gold": {"answer": "before"}}]
+    manifest = {"files": {view: digest(refs)}}
+    pinned = digest(manifest)
+    (tmp_path / "manifest.json").write_bytes(canonical(manifest))
+    path.write_bytes(canonical(refs))
+    assert _development_refs(tmp_path, pinned) == refs
+
+    refs[0]["gold"]["answer"] = "after"
+    path.write_bytes(canonical(refs))
+    with pytest.raises(DataError, match="CORRUPT_ARTIFACT"):
+        _development_refs(tmp_path, pinned)
+
+    manifest["files"][view] = digest(refs)
+    (tmp_path / "manifest.json").write_bytes(canonical(manifest))
+    with pytest.raises(DataError, match="CORRUPT_ARTIFACT"):
+        _development_refs(tmp_path, pinned)
 
 
 def test_diagnostics_separate_early_stops_unknown_work_and_regressions():
@@ -47,60 +66,35 @@ def test_diagnostics_separate_early_stops_unknown_work_and_regressions():
         summarize(report)
 
 
-def test_historical_projection_and_sealed_development_pair_order():
-    ids = [digest(i) for i in range(100)]
-    profile = dict(version="p306-live-v1", embedding_revision="enc", rerank_revision="rank")
-    scope = dict(split="Development", protocol="Distractor")
-    trials = [dict(item=dict(sample_id=k), scope=scope, arm="e6_natural", index=digest([k]))
-              for k in ids]
-    history = dict(mode="online", comparison="adaptive_natural", ids=ids, profile=profile,
-                   samples=[dict(trial=t, result="unused") for t in trials])
-    assert _versions(history, "Distractor", SimpleNamespace(**profile), ids) == {
-        t["item"]["sample_id"]: t["index"] for t in trials}
-    with pytest.raises(DataError, match="CHANGED_BASELINE"):
-        _versions(history, "Distractor", SimpleNamespace(**dict(profile, embedding_revision="other")), ids)
-    with pytest.raises(DataError, match="WRONG_SCOPE"):
-        _versions(history, "Pooled", SimpleNamespace(**profile), ids)
+def test_collections_use_existing_lite_scope_without_historical_answers():
+    names = ["c_" + digest(i) for i in range(3)]
+    scopes = [digest("shared"), digest("individual"), digest("shared")]
 
-    samples = []
-    for i, trial in enumerate(trials):
-        for name in (["e6_natural", "e6_v2_natural"] if i % 2 == 0 else
-                     ["e6_v2_natural", "e6_natural"]):
-            samples.append(dict(trial=dict(trial, arm=name), result=None, error="TIMEOUT"))
-    data = dict(history, samples=samples, run=_run_id("d-natural"), comparison="e6_v2_natural")
-    assert len(_check_batch("d-natural", data, ids)) == 200
-    samples.reverse()
-    with pytest.raises(DataError, match="UNPAIRED_RUN"):
-        _check_batch("d-natural", data, ids)
-    samples.pop()
-    with pytest.raises(DataError, match="INCOMPLETE_COHORT"):
-        _check_batch("d-natural", data, ids)
+    class Client:
+        def list_collections(self):
+            return [*names, "unrelated"]
 
+        def query(self, name, *, filter, output_fields, limit):
+            assert output_fields == ["corpus_version"]
+            return [{"corpus_version": scopes[names.index(name)]}]
 
-def test_two_yuan_covers_all_four_batches_even_with_a_higher_deployment_limit():
-    deployment = SimpleNamespace(paid_cny=10)
-    assert sum(2 * _arm_nominal(25, deployment) for _ in BATCHES) == 2 * UNITS
-    assert _arm_nominal(1, deployment) == UNITS // 100
-    for amount in (0, 26, 100):
-        with pytest.raises(DataError, match="INVALID_BUDGET"):
-            _arm_nominal(amount, deployment)
+    assert _collections(Client()) == {scopes[0]: [names[0], names[2]], scopes[1]: [names[1]]}
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Uses the live runner's fcntl-backed budget types")
-def test_four_independent_budgets_match_capacity_and_tighter_nominal_limit():
-    from deeprag.multihop.experiment import live_profile
+def test_four_batches_use_runner_quotas():
+    from deeprag.multihop.ledger import quota
 
-    profile = live_profile("enc", "rank")
     budgets = []
     for _, comparison in BATCHES.values():
-        budget = batch_budget(comparison, profile, 3600, 25)
+        budget = batch_budget(comparison, 100, 3600)
+        budget.validate()
         budgets.append(budget)
         baseline = comparison.replace("_v2_", "_")
-        assert budget.arms[comparison] == budget.arms[baseline]
-        assert budget.arms[baseline].times(2) == budget.total
-        assert budget.services["llm"].nominal == budget.total.nominal == UNITS // 2
+        assert budget.arms[comparison] == budget.arms[baseline] == quota(baseline, "all").times(100)
+        assert budget.total == budget.arms[baseline].times(2)
+        assert budget.services["llm"] == quota(baseline, "llm").times(200)
         assert budget.arms["e5_natural"].requests == 0
-    assert sum(b.total.nominal for b in budgets) == 2 * UNITS
     assert sum(b.services["llm"].tokens for b in budgets) == 18_889_600
     assert sum(b.services["embedding"].tokens for b in budgets) == 476_800
     assert sum(b.services["reranker"].tokens for b in budgets) == 61_440_000
@@ -128,7 +122,7 @@ def test_read_only_lite_projection_and_deployment_mismatch(tmp_path, real_root):
         writer.stage(index)
     assets = real_root / "acceptance"
     with Lite(tmp_path) as reader:
-        args = ([(trial.item, chunks)], "Distractor", {key: index.version})
+        args = ([(trial.item, chunks)], "Distractor")
         paths = (reader, assets / "p201-1uBAJHD4/tokenizer.json", assets / "p204-tJRCwI9G/tokenizer.json")
         [(case, resources)] = _cases(*args, profile, *paths)
         case.validate(resources.index, profile)

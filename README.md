@@ -10,7 +10,7 @@ DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文
 
 [E6-v2](docs/DESIGN.md#e6-v2-自适应路由) 沿用同一张图。高置信度单实体查询跳过规划，仍用原问检索。多跳按实际可见正文判断是否提前停止，桥接失败可回退原问。`comparison="e6_v2"` 仅供模拟单臂，`"e6_v2_natural"` 和 Development 的 `"e6_v2_equal"` 按题交替 E6、E6-v2，分别配置两臂预算。见[离线结果](docs/RESULTS.md#e6-v2-离线回放)与[配对方案](docs/EVALUATION_PLAN.md#e6-v2-自适应配对)。
 
-[四批实验与验收命令](docs/E6_PAIR.md)覆盖 Development 两协议、两档预算的准备、授权后执行与封存后分析。当前仅做离线集成。[独立 Mixed](docs/MIXED.md) 支持三臂和 E6/E6-v2 双臂 Mock，仍禁止真实派发。
+[四批实验命令](docs/E6_PAIR.md)使用已有 Lite 库和原配对入口，按 Development 两协议、两档预算运行并汇总。[独立 Mixed](docs/MIXED.md) 支持三臂和 E6/E6-v2 双臂 Mock。
 
 沿用 [experiment 入口](src/deeprag/multihop/experiment.py)。`comparison="e6"` 单独运行模拟 E6，`"adaptive_natural"` 轮换运行 E4/E5/E6，Development 另支持 `"adaptive_equal"`。显式传入 `mock=httpx.MockTransport(handler)` 和覆盖各臂的 Budget。构造示例见[测试](tests/phase4/test_adaptive.py)。样本 result 中的 route、route_reason、progress、traces、completed、stop 分别记录首选路线、原因、进展、实际查询与榜单、轮数和停止原因。HotpotQA 三臂的 evaluate 报告保留 E5−E4，新增 e6_minus_e4 与 e6_minus_e5。Mixed 仅供离线运行并单列评测。
 
