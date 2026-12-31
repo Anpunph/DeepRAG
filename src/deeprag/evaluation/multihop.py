@@ -98,6 +98,7 @@ def _arm(rows, references, scorer, raw):
         details.append(dict(sample_id=key, **evidence(result, catalogs[key], ref),
                             failure=row["error"], stop=result.get("stop"),
                             route=result.get("route"), route_reason=result.get("route_reason"),
+                            first_progress=next((event["reason"] for event in result.get("progress", [])), None),
                             candidates=row["candidates"], logical_pairs=row["logical_pairs"],
                             seconds=row["seconds"], costs=row["costs"],
                             plan_valid=result.get("plan_valid"), completed=result.get("completed", 0),

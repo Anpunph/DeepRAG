@@ -20,7 +20,7 @@ def sample(item, ref, route, rounds, arm="e6_natural"):
     result = dict(trial=trial, planned={"direct": 0, "single": 1, "multi": 2}[route],
                   completed=rounds, traces=[{} for _ in range(rounds)], prediction=prediction,
                   packed=None if not rounds else {"mapping": {}})
-    if arm == "e6_natural":
+    if arm in ("e6_natural", "e6_v2_natural"):
         result["route"] = route
     return dict(trial=trial, result=result, error=None)
 
@@ -123,6 +123,32 @@ def test_no_observed_rounds_and_unresolved_truth_are_not_zero_hop_hits():
     assert arm["acceptable_path"] == dict(count=0, n=0, rate=None)
     assert arm["rounds"]["n"] == 0 and arm["rounds"]["mean"] is None
     assert not any(sum(row.values()) for row in arm["confusion"].values())
+
+
+def test_v2_pair_uses_judged_ids_and_keeps_failures():
+    fact = Label("fact", ("single", 1), (("A", 0),))
+    inputs, refs = build({"A": ("One.",)}, [
+        ("Gain?", fact), ("Loss?", fact), ("Stable?", fact), ("Pending?", Label("fact", None))])
+    samples = []
+    for q, _ in inputs:
+        base = ("failure", None) if q.question == "Gain?" else ("single", 1)
+        revised = ("failure", None) if q.question == "Loss?" else ("single", 1)
+        samples.append(sample(q, refs, *base))
+        row = sample(q, refs, *revised, arm="e6_v2_natural")
+        if row["result"]:
+            row["result"]["route_reason"] = "SINGLE_LOOKUP"
+        samples.append(row)
+    data = dict(ids=[q.sample_id for q, _ in inputs], samples=samples[::-1],
+                comparison="e6_v2_natural", mode="mock")
+    report = evaluate(data, refs)
+    assert report["paired"]["n"] == 3
+    assert report["paired"]["metrics"]["acceptable_path"]["delta"] == 0
+    assert report["arms"]["e6_v2_natural"]["planning_skipped"] == 3
+    assert report["arms"]["e6_v2_natural"]["technical_failures"] == 1
+    assert report["arms"]["e6_natural"]["unresolved"] == 1
+    data["samples"].pop()
+    with pytest.raises(DataError, match="INCOMPLETE_COHORT"):
+        evaluate(data, refs)
 
 
 def test_reject_invalid_gold_and_cross_scope_or_inconsistent_results():

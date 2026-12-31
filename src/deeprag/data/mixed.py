@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 
 from deeprag.generation.offline import QuestionInput
-from deeprag.retrieval.chunks import windows
+from deeprag.retrieval.chunks import Chunk, windows
 
 from .contracts import DataError, digest
 
@@ -18,30 +18,44 @@ class Label:
     shortest: RoutePath | None  # None means adjudication pending.
     facts: tuple[tuple[str, int], ...] = ()
     equivalents: tuple[RoutePath, ...] = ()
+    answer: str | None = None  # Reviewed QA only. Transforms have a deterministic rule.
 
 
 @dataclass(frozen=True)
 class References:
     catalog: str
     labels: dict[str, Label]
+    chunks: dict[str, Chunk]
 
 
 def identity(question: str) -> str:
     return digest(["mixed-synthetic-v1", question])
 
 
-def build(documents: dict[str, tuple[str, ...]], cases: list[tuple[str, Label]]):
-    """Return just (QuestionInput, shared chunks) pairs for inference, and separate gold."""
+def project(documents: dict[str, tuple[str, ...]], questions: list[str]):
+    """The inference projection never takes annotations as input."""
     chunks = tuple(sorted((c for title, lines in documents.items() for c in windows(title, lines)),
                           key=lambda c: c.chunk_id))
+    if not questions:
+        raise DataError("INCOMPLETE_COHORT")
+    if any(type(q) is not str or not q.strip() for q in questions):
+        raise DataError("INVALID_MIXED_CASE")
+    items = {identity(q): q for q in questions}
+    if len(items) != len(questions):
+        raise DataError("DUPLICATE_SAMPLE")
+    return tuple((QuestionInput(key, items[key]), chunks) for key in sorted(items))
+
+
+def build(documents: dict[str, tuple[str, ...]], cases: list[tuple[str, Label]]):
+    """Return just (QuestionInput, shared chunks) pairs for inference, and separate gold."""
+    inputs = project(documents, [q for q, _ in cases])
+    chunks = inputs[0][1]
     visible = {(c.document_title, i) for c in chunks for i in c.sentence_ids}
-    inputs, labels = [], {}
+    labels = {}
     for question, label in cases:
-        if type(question) is not str or not question.strip() or label.task not in TASKS:
+        if label.task not in TASKS:
             raise DataError("INVALID_MIXED_CASE")
         key = identity(question)
-        if key in labels:
-            raise DataError("DUPLICATE_SAMPLE")
         transform = label.task == "transform"
         if transform and (not question.startswith("Uppercase: ")
                           or not question.removeprefix("Uppercase: ").strip()):
@@ -64,16 +78,12 @@ def build(documents: dict[str, tuple[str, ...]], cases: list[tuple[str, Label]])
                     or label.task in ("comparison", "bridge") and len(titles) < 2):
                 raise DataError("MISSING_EVIDENCE")
         labels[key] = label
-        inputs.append((QuestionInput(key, question), chunks))
-    if not inputs:
-        raise DataError("INCOMPLETE_COHORT")
-    inputs.sort(key=lambda pair: pair[0].sample_id)
-    return tuple(inputs), References(digest([c.visible() for c in chunks]), labels)
+    return inputs, References(digest([c.visible() for c in chunks]), labels,
+                              {c.chunk_id: c for c in chunks})
 
 
-def synthetic():
-    """Two examples per task. Every question sees the same corpus, including distractors."""
-    documents = {
+def documents():
+    return {
         "Copper Jetty": ("Copper Jetty opened in 1986.", "It has four cranes."),
         "Larch Jetty": ("Larch Jetty opened in 1974.", "It has seven cranes."),
         "Pine Jetty": ("Pine Jetty opened in 1962.", "It has five cranes."),
@@ -88,10 +98,14 @@ def synthetic():
         "Moon Tides": ("The author of Moon Tides is Beck Bell.",),
         "Beck Bell": ("Beck Bell studied astronomy.",),
     }
+
+
+def synthetic():
+    """Two examples per task. Every question sees the same corpus, including distractors."""
     direct = Label("transform", ("direct", 0))
     # Both names are explicit. Joint lookup and decomposed lookup are both valid.
     comparison = (("multi", 1), ("multi", 2))
-    return build(documents, [
+    return build(documents(), [
         ("Uppercase: north pier 17", direct),
         ("Uppercase: Paper Tides / v2", direct),
         ("When did Larch Jetty open?", Label("fact", ("single", 1), (("Larch Jetty", 0),))),

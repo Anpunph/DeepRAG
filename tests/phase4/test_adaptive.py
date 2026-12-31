@@ -310,6 +310,9 @@ def test_v2_pair_fallback_fusion_resume_and_score(mode, depth, real_root):
     assert args[-1].arms[arm] == args[-1].arms["e6_" + mode]
     report = evaluate(bundle, [gold("bridge")], real_root / "upstream/hotpot")
     assert report["paired"]["n"] == 1 and report["arms"][arm]["rows"][0]["fallback"]
+    from deeprag.evaluation.e6_pair import summarize
+
+    assert summarize(report)["arms"][arm]["bridge_fallbacks"] == 1
     fake.requests.clear()
     assert asyncio.run(experiment(*args, mock=fake.transport)) == bundle and not fake.requests
 

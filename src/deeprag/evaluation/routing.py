@@ -1,17 +1,23 @@
 """Offline routing diagnostics for verified Mixed experiment data, separate from HotpotQA."""
+import json
 from collections import Counter
+from pathlib import Path
 from statistics import fmean
 
-from deeprag.data.contracts import DataError
+from deeprag.data.contracts import DataError, digest, outside_repo
 from deeprag.data.mixed import PATHS, TASKS, Label, References, identity
+from deeprag.generation.budget import UNITS
 
-from .paired import ratio
+from .hotpot import diagnose
+from .paired import paired_means, ratio
 
 ARMS = {"e6": ("e6_natural",), "e6_v2": ("e6_v2_natural",),
         "e6_v2_natural": ("e6_natural", "e6_v2_natural"),
         "adaptive_natural": ("e4_natural", "e5_natural", "e6_natural")}
 FIXED = {"e4_natural": "single", "e5_natural": "multi"}
 LIMIT = {"direct": 0, "single": 1, "multi": 2}
+SERVICES = ("llm", "embedding", "reranker")
+USAGE = ("requests", "tokens", "pairs", "nominal")
 
 
 def _decision(row: dict) -> tuple[str, int | None]:
@@ -48,8 +54,9 @@ def _classify(label: Label, route: str, rounds: int | None) -> str:
     return "wrong_route"
 
 
-def _detail(row: dict, label: Label) -> dict:
+def _detail(row: dict, refs: References) -> dict:
     item = row["trial"]["item"]
+    label = refs.labels[item["sample_id"]]
     route, rounds = _decision(row)
     result = row["result"] or {}
     visible = {(r["title"], r["sent_id"])
@@ -57,12 +64,31 @@ def _detail(row: dict, label: Label) -> dict:
     detail = dict(sample_id=item["sample_id"], task=label.task, route=route, completed=rounds,
                   failure=row["error"], outcome=_classify(label, route, rounds),
                   expected=label.shortest[0] if label.shortest else None)
+    prediction = result.get("prediction", {})
+    detail["prediction_error"] = prediction.get("error")
+    detail["route_reason"] = result.get("route_reason")
+    detail["stop"] = result.get("stop")
+    if "costs" in row:
+        detail["costs"] = row["costs"]
     if label.task == "transform":
-        prediction = result.get("prediction", {})
         expected = item["question"].removeprefix("Uppercase: ").upper()
         detail["transform_exact"] = not prediction.get("error") and prediction.get("answer") == expected
     elif label.shortest:
-        detail["evidence_complete"] = route in ("single", "multi") and set(label.facts) <= visible
+        gold = set(label.facts)
+        detail["evidence_complete"] = route in ("single", "multi") and gold <= visible
+        if rounds == 2 and all("reranked" in t for t in result["traces"]):
+            first, second = [{(refs.chunks[k].document_title, i)
+                              for k, _ in t["reranked"][:10] for i in refs.chunks[k].sentence_ids}
+                             for t in result["traces"]]
+            missing = gold - first
+            if missing:
+                detail["additional_hit"] = bool(missing & second)
+        if label.answer is not None:
+            key = item["sample_id"]
+            answers = {key: prediction["answer"]} if prediction.get("answer") else {}
+            metrics = diagnose(dict(answer=answers, sp={}), [
+                dict(_id=key, answer=label.answer, supporting_facts=label.facts)])["macro"]
+            detail.update(answer_em=bool(metrics["em"]), answer_f1=metrics["f1"])
     return detail
 
 
@@ -87,9 +113,16 @@ def _summary(rows: list[dict]) -> dict:
                   wrong_route=_rate(counts["wrong_route"], n),
                   rounds=dict(n=len(rounds), total=sum(rounds), mean=fmean(rounds) if rounds else None,
                               histogram={str(i): rounds.count(i) for i in range(3)}))
-    for field in ("transform_exact", "evidence_complete"):
+    for field in ("transform_exact", "evidence_complete", "additional_hit", "answer_em"):
         values = [r[field] for r in judged if field in r]
         report[field] = _rate(sum(values), len(values))
+    f1 = [r["answer_f1"] for r in judged if "answer_f1" in r]
+    report["answer_f1"] = dict(n=len(f1), mean=fmean(f1) if f1 else None)
+    report["prediction_errors"] = sum(bool(r["prediction_error"]) for r in rows)
+    report["planning_skipped"] = sum(r["route_reason"] == "SINGLE_LOOKUP" for r in rows)
+    if rows and all("costs" in r for r in rows):
+        costs = {s: {k: sum(r["costs"][s][k] for r in rows) for k in USAGE} for s in SERVICES}
+        report.update(costs=costs, nominal_cny=sum(c["nominal"] for c in costs.values()) / UNITS)
     return report
 
 
@@ -113,7 +146,7 @@ def evaluate(data: dict, references: References) -> dict:
         if (arm not in groups or key not in labels or key in groups[arm]
                 or subjects.setdefault(key, subject) != subject):
             raise DataError("UNPAIRED_RUN")
-        groups[arm][key] = _detail(row, labels[key])
+        groups[arm][key] = _detail(row, references)
     arms = {}
     for arm, group in groups.items():
         if len(group) != len(ids):
@@ -121,4 +154,53 @@ def evaluate(data: dict, references: References) -> dict:
         rows = [group[key] for key in ids]
         tasks = {task: _summary([r for r in rows if r["task"] == task]) for task in TASKS}
         arms[arm] = dict(**_summary(rows), by_task=tasks, rows=rows)
-    return dict(protocol="Mixed", comparison=data["comparison"], arms=arms)
+    report = dict(protocol="Mixed", mode="mock", comparison=data["comparison"], arms=arms)
+    if data["comparison"] == "e6_v2_natural":
+        # Both arms were aligned above. Technical failures are misses, unresolved labels stay out.
+        def hits(arm):
+            return [dict(acceptable_path=int(r["outcome"] == "hit")) for r in arms[arm]["rows"]
+                    if r["expected"] is not None]
+
+        base, revised = map(hits, ARMS[data["comparison"]])
+        report["paired"] = paired_means(base, revised) if base else dict(n=0, metrics={})
+    return report
+
+
+def load_report(path: Path, checksum: str, refs: References) -> dict:
+    """Read Bundle.save output without importing the Linux runtime. Trust the checksum separately."""
+    try:
+        data = json.loads(outside_repo(path).read_bytes())
+        if digest(data) != checksum:
+            raise DataError("ARTIFACT_MISMATCH")
+        for row in data["samples"]:
+            costs = row["costs"]
+            if (costs.keys() != set(SERVICES) or any(
+                    c.keys() != set(USAGE) or any(type(v) is not int or v < 0 for v in c.values())
+                    for c in costs.values())):
+                raise DataError("INVALID_USAGE")
+            result = row["result"]
+            if result is None:
+                continue
+            if result["prediction"]["mode"] != "mock":
+                raise DataError("INVALID_COMPARISON")
+            retrieved = set()
+            for i, trace in enumerate(result["traces"], 1):
+                ids = [key for key, _ in trace["reranked"]]
+                if trace["hop"] != i or len(set(ids)) != len(ids):
+                    raise DataError("WRONG_EVIDENCE")
+                for key in ids:
+                    chunk = refs.chunks.get(key)
+                    if chunk is None or digest(trace["chunks"].get(key)) != digest(chunk.visible()):
+                        raise DataError("WRONG_EVIDENCE")
+                retrieved.update(ids)
+            for line in (result["packed"] or {}).get("mapping", {}).values():
+                key = line["chunk_id"]
+                chunk = refs.chunks.get(key)
+                if (key not in retrieved or line["document_id"] != chunk.document_id
+                        or line["title"] != chunk.document_title or type(line["sent_id"]) is not int
+                        or line["sent_id"] not in chunk.sentence_ids):
+                    raise DataError("WRONG_EVIDENCE")
+        report = evaluate(data, refs)
+        return dict(report, run=data["run"], checksum=checksum)
+    except (AttributeError, IndexError, TypeError, ValueError, KeyError):
+        raise DataError("INVALID_MIXED_RESULT") from None
