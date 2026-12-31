@@ -1,0 +1,162 @@
+"""Scripted semantic judgments; verify projection, grounding and local decisions."""
+import asyncio
+import json
+from dataclasses import replace
+
+import httpx
+import pytest
+from test_planning import BRIDGE, COMPARE, case, envelope, setup
+
+from deeprag.data.contracts import DataError
+from deeprag.generation.assessment import assess
+from deeprag.generation.offline import QuestionInput, pack
+from deeprag.query.tasks import OfflineTasks
+from deeprag.retrieval.chunks import windows
+
+LOOKUP = "Where was Iris Vale born?"
+ROME = "Iris Vale was born in Rome."
+PARIS = "Iris Vale was born in Paris."
+
+
+def packed(question, *facts, budget=1200):
+    hits = [windows(f"Article {i}", (text,))[0] for i, text in enumerate(facts)]
+    return pack(QuestionInput("private-id", question), hits, budget=budget)
+
+
+def check(target, kind, detail, *citations):
+    return dict(target=target, finding=kind, detail=detail,
+                citations=[dict(ref=r, quote=q) for r, q in citations])
+
+
+def run(context, *rows, plan=None, reply=None):
+    def answer(request):
+        assert "authorization" not in request.headers
+        body = json.loads(request.content)
+        assert body["response_format"]["json_schema"]["name"] == "evidence_v1"
+        visible = json.loads(body["messages"][1]["content"])
+        assert visible == dict(question=context.request.question, evidence=context.request.context,
+                               subquestions=[s.raw for s in plan.steps] if plan else [])
+        assert "private-id" not in str(body) and "HIDDEN" not in str(body)
+        return reply or envelope(dict(checks=list(rows)))
+    return asyncio.run(assess(context, OfflineTasks(httpx.MockTransport(answer)), plan))
+
+
+def test_single_only_sees_final_packed_evidence():
+    context = packed(LOOKUP, ROME, "HIDDEN" * 30, budget=80)
+    context.stats["gold"] = "HIDDEN"
+    context.mapping["S1"]["private"] = "HIDDEN"
+    result = run(context, check("Q", "supported", "Birthplace given", ("S1", "born in Rome")))
+    assert result.status == "sufficient" and not result.gaps
+    assert result.receipt.settled and result.receipt.usage.total == 585
+    assert result.checks[0].refs == ("S1",)
+    assert context.mapping[result.checks[0].refs[0]]["sent_id"] == 0
+
+
+def test_bridge_alternative_chain_and_disconnected_names():
+    plan = setup(BRIDGE, case())[1].plan
+    assert plan.valid
+    alias = "Glass Harbor was written by Dawn, the pen name of Iris Vale."
+    link = ("S1", "Dawn, the pen name of Iris Vale")
+    city = ("S2", "born in Rome")
+    first = check("1", "supported", "Author identified", link)
+    second = check("2", "supported", "Birthplace given", city)
+    ok = run(packed(BRIDGE, alias, ROME), check("Q", "supported", "Alias links both", link, city),
+             first, second, plan=plan)
+    assert ok.status == "sufficient" and ok.checks[0].refs == ("S1", "S2")
+    wrong = "Another Iris Vale was born in Rome."
+    gap = run(packed(BRIDGE, alias, wrong), check("Q", "chain", "Namesakes not linked", link, city),
+              first, second, plan=plan)
+    assert gap.status == "insufficient" and [g.kind for g in gap.gaps] == ["chain"]
+
+
+def test_direct_evidence_answers_question_without_naming_planned_bridge():
+    plan = setup(BRIDGE, case())[1].plan
+    fact = "The author of Glass Harbor was born in Rome."
+    result = run(packed(BRIDGE, fact),
+                 check("Q", "supported", "Birthplace given for the author", ("S1", fact)),
+                 check("1", "entity", "Author not named"),
+                 check("2", "chain", "Cannot bind the name"), plan=plan)
+    assert result.status == "sufficient" and not result.gaps
+    assert [c.kind for c in result.checks] == ["supported", "entity", "chain"]
+
+
+@pytest.mark.parametrize("kind", ["entity", "relation"])
+def test_missing_bridge_target(kind):
+    plan = setup(BRIDGE, case())[1].plan
+    result = run(packed(BRIDGE, "Glass Harbor is a novel."),
+                 check("Q", "chain", "Author unknown"),
+                 check("1", kind, "Identify the author of Glass Harbor"),
+                 check("2", "attribute", "Birthplace unknown"), plan=plan)
+    assert result.status == "insufficient"
+    assert result.gaps[1].kind == kind and result.gaps[1].question == plan.steps[0].raw
+
+
+def test_comparison_requires_matching_dates_and_both_sides():
+    plan = setup(COMPARE, case("comparison"))[1].plan
+    assert plan.valid
+    left = "Mount Ember was 500 meters high in 1990."
+    right = "Mount Jade was 600 meters high in 1991."
+    a, b = ("S1", "500 meters"), ("S2", "600 meters")
+    first = check("1", "supported", "Ember measured", a)
+    gap = run(packed(COMPARE, left, right), check("Q", "attribute", "No same-year pair", a, b),
+              first, check("2", "attribute", "Need Jade height in 1990", b), plan=plan)
+    assert gap.status == "insufficient" and gap.gaps[-1].target == "2"
+    both = run(packed(COMPARE, left, right.replace("1991", "1990")),
+               check("Q", "supported", "Comparable measurements", a, b),
+               first, check("2", "supported", "Jade measured", b), plan=plan)
+    assert both.status == "sufficient"
+
+
+def test_rejected_rewrite_does_not_hide_valid_raw_steps_or_bypass_unsettled_plan():
+    proposal = case()
+    proposal["first"]["rewrite"] = "HIDDEN unrelated query"
+    plan = setup(BRIDGE, proposal)[1].plan
+    assert not plan.valid
+    context = packed(BRIDGE, "Glass Harbor is a novel.")
+    result = run(context, *(check(t, "chain", "Missing author") for t in ("Q", "1", "2")), plan=plan)
+    assert result.status == "insufficient" and len(result.gaps) == 3
+    unsettled = replace(plan, receipt=replace(plan.receipt, usage=None, fault="TRANSPORT_FAILURE"))
+    with pytest.raises(DataError, match="UNSETTLED"):
+        run(context, plan=unsettled)
+
+
+def test_conflict_requires_two_distinct_grounded_sides():
+    row = check("Q", "conflict", "Incompatible birthplaces for Iris Vale",
+                ("S1", "Rome"), ("S2", "Paris"))
+    result = run(packed(LOOKUP, ROME, PARIS), row)
+    assert result.status == "conflict" and result.gaps[0].quotes == ("Rome", "Paris")
+    duplicate = check("Q", "conflict", "Two claims", ("S1", "Rome"), ("S2", "in Rome"))
+    assert run(packed(LOOKUP, ROME, ROME), duplicate).error == "MISSING_CONFLICT_SIDES"
+
+
+@pytest.mark.parametrize("row,code", [
+    (check("Q", "supported", "No citation"), "MISSING_SUPPORT"),
+    (check("Q", "supported", "Not visible", ("S2", "Rome")), "INVALID_REFERENCE"),
+    (check("Q", "supported", "Invented", ("S1", "Paris")), "QUOTE_MISMATCH"),
+    (check("Q", "conflict", "One side", ("S1", "Rome")), "MISSING_CONFLICT_SIDES"),
+    (check("1", "supported", "Wrong step", ("S1", "Rome")), "CHECK_TARGET_MISMATCH"),
+    ({"answer": "Rome"}, "OBJECT_FIELDS"),
+])
+def test_invalid_judgment_is_a_technical_error(row, code):
+    result = run(packed(LOOKUP, ROME), row)
+    assert result.status == "error" and result.error == code and result.receipt.settled
+    assert not result.checks and not result.gaps
+
+
+def test_no_dispatch_on_empty_oversize_or_mismatched_inputs():
+    tasks = OfflineTasks(httpx.MockTransport(lambda _: pytest.fail("unexpected dispatch")))
+    empty = asyncio.run(assess(packed(LOOKUP), tasks))
+    assert empty.status == "insufficient" and empty.receipt is None
+    large = asyncio.run(assess(packed(LOOKUP, "界" * 1100), tasks))
+    assert large.status == "error" and large.error == "INPUT_BUDGET"
+    assert not large.receipt.settled
+    context = packed(LOOKUP, ROME)
+    with pytest.raises(DataError, match="VISIBLE_ID_MISMATCH"):
+        asyncio.run(assess(replace(context, mapping={}), tasks))
+    with pytest.raises(DataError, match="PLAN_QUESTION_MISMATCH"):
+        asyncio.run(assess(context, tasks, setup(BRIDGE, case())[1].plan))
+
+
+def test_incomplete_output_never_becomes_a_gap():
+    result = run(packed(LOOKUP, ROME), reply=envelope({}, finish="length"))
+    assert result.error == "INCOMPLETE_OUTPUT" and result.receipt.settled and not result.gaps
