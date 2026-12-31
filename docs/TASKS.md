@@ -22,7 +22,11 @@ v0.3 前置。P3-01～05 计划、约束、桥接、动态检索、跨轮融合�
 
 ## Phase 4 自适应检索 · v0.3
 
-[E6 StateGraph](DESIGN.md#自适应检索与反馈) 已合并。已完成[双协议 Smoke](RESULTS.md#phase-4-e6-双协议真实-smoke) 和 [Development 自然与等预算三臂对照](RESULTS.md#phase-4-e6-development-三臂对照)。自然组节省检索但 Joint F1 下降，等预算组保留 9 次技术失败。[E6-v2 离线回放](RESULTS.md#e6-v2-离线回放)已完成。[双臂批处理](E6_PAIR.md)沿用原账本和只读资产，待 Linux 验收与[真实配对](EVALUATION_PLAN.md#e6-v2-自适应配对)。[Mixed](MIXED.md) 已接入 E4/E5/E6 三臂和 E6/E6-v2 双臂 Mock，待完整八题 Linux 验收、真实去重、人工盲审和冻结。正式错路由评估另行授权。A3 随 E7 母组按[既有方案](EVALUATION_PLAN.md)执行。
+[E6 StateGraph](DESIGN.md#自适应检索与反馈) 已合并。已完成[双协议 Smoke](RESULTS.md#phase-4-e6-双协议真实-smoke) 和 [Development 自然与等预算三臂对照](RESULTS.md#phase-4-e6-development-三臂对照)。自然组节省检索但 Joint F1 下降，等预算组保留 9 次技术失败。
+
+[E6-v2 离线回放](RESULTS.md#e6-v2-离线回放)、[双臂批处理验收](E6_PAIR.md)和 [Development 真实配对](RESULTS.md#e6-v2-development-真实配对)已完成。四批共 400 对，E6-v2 的 Joint F1 均提高，检索轮数增加。1 次技术失败计零。
+
+[Mixed](MIXED.md) 八题已通过 Linux 三臂和双臂 Mock 验证，待真实跨集去重、人工盲审和冻结。正式错路由评估另行授权。A3 随 E7 母组按[既有方案](EVALUATION_PLAN.md)执行。
 
 ## Phase 5 上下文与证据验证 · v0.4
 
