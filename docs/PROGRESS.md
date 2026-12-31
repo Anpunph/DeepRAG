@@ -15,6 +15,6 @@
 
 - **历史实测**　[Smoke](RESULTS.md#phase-4-e6-双协议真实-smoke) 120 题次，[Development](RESULTS.md#phase-4-e6-development-三臂对照) 双协议自然与等预算共 1,200 题次。官方 12 项与逐题复算一致。自然组无技术失败，等预算 1 次 503 和 8 次超时均计零、冻结占额且未重发。含恢复共 4,949.5 秒，Qwen 名义上界 ¥1.2366756，实付未核账。
 - **历史三臂结论**　自然组 E6 对 E5 少 32.6% 检索轮数，Qwen Token 仅少 0.2%。Distractor、Pooled 的 Joint F1 分别下降 6.45、8.47 点，95% 配对区间均低于零。等预算分别下降 4.77、0.57 点，区间跨零。四组点估计均低于 E4。标题可见仍会漏证。
-- **Mixed v1**　复用云端跨集去重、AI 辅助人工复核和冻结结果。四类各 2 题，13 篇文档，审核 1 人，未决 0 题。冻结目录为 `/workspace/deeprag-data/acceptance/mixed-v1/frozen/`，公开投影和清单摘要见[输入入口](../src/deeprag/experiments/mixed.py)。已接入三臂及双臂真实评测，Windows 相关离线测试 13 项通过，4 项因 Linux 依赖跳过。未调用真实模型。
+- **Mixed v1**　复用云端跨集去重、AI 辅助人工复核和冻结结果。四类各 2 题，13 篇文档，审核 1 人，未决 0 题。冻结目录为 `/workspace/deeprag-data/acceptance/mixed-v1/frozen/`，公开投影和清单摘要见[输入入口](../src/deeprag/experiments/mixed.py)。已接入三臂及双臂真实评测。Windows 此前 13 项离线测试通过，4 项因 Linux 依赖跳过。修复 Lite 集合枚举的导入回归后，仅复测原枚举用例，在未安装 Milvus Lite 的 Windows 环境通过。未调用真实模型。
 - **Mixed Linux 离线验收**　[第 1 节](MIXED.md)累计 5 项通过，复用此前 4 项，原失败用例在临时 Lite 库和模拟 HTTP 下通过。另有 4 项定向回归通过。Lite 2.4.12 把集合 ID 的末字节 `0x27` 当成 SQL 单引号，现仅对受影响的新集合追加下划线，保留索引身份和已有索引。用失败库副本续建后，8 个作用域均可绑定，原 7 个集合的数据和向量缓存未变。
 - **下一步**　Mixed 正式评测待授权，预期两批分别为 24 和 16 题次，按臂保留 8 题。共享桥接的独立效果验证、[E5-v2 端到端配对](EVALUATION_PLAN.md#e5-v2-固定两跳配对)待另行授权，A3 沿用 E7 母组协议。Phase 4 尚未全部验收，未进入 Phase 5，Final 保持封存。

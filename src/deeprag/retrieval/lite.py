@@ -1,13 +1,17 @@
 """Local staging and validated read-only search, one collection per scope/version."""
+from __future__ import annotations
+
 import re
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from deeprag.data.contracts import DataError, outside_repo
 
-from .dense import DIM, DenseIndex, matrix, sha
+if TYPE_CHECKING:
+    from .dense import DenseIndex
 
 
 def _quoted_id(name: str) -> bool:
@@ -68,6 +72,8 @@ class Lite:
     def stage(self, index: DenseIndex) -> None:
         from pymilvus import DataType
 
+        from .dense import DIM, sha
+
         if not self.build:
             raise DataError("READ_ONLY")
         client = self.client
@@ -101,6 +107,8 @@ class Lite:
                                                 "corpus_version", "vector_digest"])
 
     def verify(self, index: DenseIndex) -> None:
+        from .dense import sha
+
         name = collection_name(self.client, index.name)
         meta = self.client.describe_index(name, "vector")
         if meta["index_type"] != "FLAT" or meta["metric_type"] != "COSINE":
@@ -118,6 +126,8 @@ class Lite:
         self.ready[index.name] = name
 
     def search(self, index: DenseIndex, vector: np.ndarray, k: int) -> list:
+        from .dense import matrix
+
         if (index.name not in self.ready or not re.fullmatch("c_[0-9a-f]{64}", index.name)
                 or type(k) is not int or k <= 0):
             raise DataError("UNBOUND_INDEX")
