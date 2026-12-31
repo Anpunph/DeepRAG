@@ -3,6 +3,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 
 from deeprag.config import SETTINGS
+from deeprag.data.contracts import DataError, canonical
 from deeprag.query.constraints import normalize
 from deeprag.retrieval.bm25 import tokenize
 from deeprag.retrieval.chunks import Chunk
@@ -27,8 +28,48 @@ def fits(request):
     return input_tokens(request) <= SETTINGS.llm.max_input_tokens
 
 
-def refine(item, hits, baseline, *, subjects=(), binding=None):
+def grouped_cost(hits, request, bound):
+    """Exact costs for regrouped whole lines. JSON string bytes add without the two quotes."""
+    def cost(text):
+        return len(text), len(canonical(text)) - 2
+
+    if not request.allowed:
+        request = offline.GenerationRequest(request.question, "[S1] x\n", ("S1",))
+        bound = input_tokens(request)
+    fixed = bound - cost(request.context)[1]
+    headers, bodies, owner = {}, {}, {}
+    for chunk in hits:
+        headers[chunk.chunk_id] = cost(f"[{chunk.document_title}]\n")
+        for i, text in zip(chunk.sentence_ids, chunk.sentences, strict=True):
+            key = chunk.document_id, i
+            owner.setdefault(key, chunk.chunk_id)
+            bodies[key] = cost(text)
+    # Markers depend only on the number of visible sentences, including S9 -> S10.
+    markers = [(0, fixed)]
+    for n in range(1, len(bodies) + 1):
+        chars, wire = cost(f"[S{n}] \n")
+        markers.append((markers[-1][0] + chars, markers[-1][1] + wire))
+
+    def usage(keys):
+        if not keys:
+            return 0, 0
+        chars, wire = markers[len(keys)]
+        for k in keys:
+            chars += bodies[k][0]
+            wire += bodies[k][1]
+        for cid in {owner[k] for k in keys}:
+            chars += headers[cid][0]
+            wire += headers[cid][1]
+        return chars, wire
+
+    return usage
+
+
+def refine(item, hits, baseline, *, subjects=(), binding=None, diagnostics=None):
     """Keep the E6-v2 selection, regroup split chunks and try local repairs."""
+    missing = [r for r in baseline.stats["skipped"] if r["reason"] == "BUDGET"]
+    if not missing and diagnostics is None:
+        return baseline
     hits = hits[:SETTINGS.retrieval.top_k]
     budget = baseline.stats["budget"]
     bridge = binding if binding and binding["status"] == "found" else {}
@@ -43,14 +84,25 @@ def refine(item, hits, baseline, *, subjects=(), binding=None):
     refs = list(baseline.mapping.values())
     kept = {key(r) for r in refs}
     titles = {normalize(r["title"]) for r in refs}
-    first = {}
-    for r in refs:
-        first.setdefault(r["chunk_id"], key(r))
     # Protect every represented chunk's first line, including both hop leaders.
-    protected = set(first.values()) | anchors
-    tails = [key(r) for r in reversed(refs) if key(r) not in protected
-             and normalize(r["title"]) not in targets]
-    missing = [r for r in baseline.stats["skipped"] if r["reason"] == "BUDGET"]
+    seen, protected = set(), {}
+    for r in refs:
+        reasons = []
+        if r["chunk_id"] not in seen:
+            reasons.append("first")
+            seen.add(r["chunk_id"])
+        if key(r) in anchors:
+            reasons.append("bridge")
+        if normalize(r["title"]) in targets:
+            reasons.append("target")
+        protected[key(r)] = reasons
+    tails = [key(r) for r in reversed(refs) if not protected[key(r)]]
+    bound = input_tokens(baseline.request)
+    if diagnostics is not None:
+        diagnostics.update(protected=protected, trials={}, bound=bound)
+    if not missing:
+        return baseline
+    usage = grouped_cost(hits, baseline.request, bound)
 
     def priority(r):
         if key(r) in anchors:
@@ -59,35 +111,67 @@ def refine(item, hits, baseline, *, subjects=(), binding=None):
             return 1
         return 2
 
-    def render(wanted):
-        groups = []
-        for c in hits:
-            pairs = [(i, text) for i, text in zip(c.sentence_ids, c.sentences, strict=True)
-                     if (c.document_id, i) in wanted]
-            if pairs:
-                ids, texts = zip(*pairs)
-                groups.append(replace(c, sentence_ids=ids, sentences=texts))
-        packed = offline.pack(item, groups, budget=budget, fits=fits)
-        return packed if len(packed.mapping) == len(wanted) else None
+    def limit(keys):
+        chars, tokens = usage(keys)
+        if chars > budget:
+            return "BUDGET"
+        if tokens > SETTINGS.llm.max_input_tokens:
+            return "TOKEN_BOUND"
+        return None
 
-    result = baseline
+    if diagnostics is not None:
+        # A bridge repair can make a previously absent target title visible.
+        initial_eligible = {key(r) for r in missing if priority(r) < 2}
+    original = kept
+    swapped = False
     while missing:
         ref = min(missing, key=priority)
         missing.remove(ref)
         wanted = kept | {key(ref)}
-        candidate = render(wanted)
-        if candidate is None and priority(ref) < 2:
+        kind = priority(ref)
+        direct = limit(wanted)
+        attempts = []
+        if direct is None:
+            outcome = "added"
+        elif kind == 2:
+            outcome = "ineligible"
+        elif swapped:
+            outcome = "swap_used"
+        elif not tails:
+            outcome = "no_tail"
+        else:
+            outcome = "no_fit"
             for tail in tails:
-                candidate = render(wanted - {tail})
-                if candidate is not None:
+                blocked = limit(wanted - {tail})
+                attempts.append((tail, blocked))
+                if blocked is None:
                     wanted.remove(tail)
-                    tails = []
+                    swapped = True
+                    outcome = "swapped"
                     break
-        if candidate is not None:
-            kept, result = wanted, candidate
+        if diagnostics is not None:
+            diagnostics["trials"][key(ref)] = dict(
+                kind=("bridge", "target", "ordinary")[kind], initial_eligible=key(ref) in initial_eligible,
+                direct=direct, attempts=attempts, outcome=outcome)
+        if outcome in ("added", "swapped"):
+            kept = wanted
             titles.add(normalize(ref["title"]))
-    if result is baseline:
+    if kept == original:
         return baseline
+    # Only materialize the final selection. All prefix costs are monotone.
+    groups = []
+    for c in hits:
+        pairs = [(i, text) for i, text in zip(c.sentence_ids, c.sentences, strict=True)
+                 if (c.document_id, i) in kept]
+        if pairs:
+            ids, texts = zip(*pairs)
+            groups.append(replace(c, sentence_ids=ids, sentences=texts))
+    result = offline.pack(item, groups, budget=budget)
+    actual = result.stats["used"], input_tokens(result.request)
+    if len(result.mapping) != len(kept) or actual != usage(kept):
+        raise DataError("PACKING_DRIFT")
+    if diagnostics is not None:
+        diagnostics["new_bound"] = actual[1]
     skipped = [r for r in baseline.stats["skipped"] if key(r) not in kept]
     skipped.extend(dict(r, reason="LOCAL_SWAP") for r in refs if key(r) not in kept)
     result.stats.update(policy=LOCAL, retrieved=baseline.stats["retrieved"], skipped=skipped)

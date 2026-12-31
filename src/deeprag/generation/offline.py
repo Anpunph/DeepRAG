@@ -61,7 +61,8 @@ class Packed:
 def pack(item: QuestionInput, hits: list[Chunk], *,
          top_k: int = SETTINGS.retrieval.top_k, budget: int = SETTINGS.context.budget,
          leaders: tuple[str, ...] = (),
-         fits: Callable[[GenerationRequest], bool] | None = None) -> Packed:
+         fits: Callable[[GenerationRequest], bool] | None = None,
+         token_skips: set | None = None) -> Packed:
     """Charge the exact rendered passage string, including markers and separators."""
     if type(top_k) is not int or top_k < 1 or type(budget) is not int or budget < 0:
         raise DataError("INVALID_PACKING")
@@ -86,6 +87,8 @@ def pack(item: QuestionInput, hits: list[Chunk], *,
                 skipped.append({**ref, "reason": "BUDGET" if text.strip() else "EMPTY"})
                 continue
             if fits and not fits(GenerationRequest(item.question, context + line, (*mapping, token))):
+                if token_skips is not None:
+                    token_skips.add(identity)
                 skipped.append({**ref, "reason": "BUDGET"})
                 continue
             if chunk.chunk_id not in selected:

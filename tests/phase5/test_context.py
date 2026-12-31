@@ -1,10 +1,13 @@
 """Synthetic whole-sentence and sealed-row fixtures, no external assets."""
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import pytest
 
 from deeprag.data.contracts import DataError
+from deeprag.data.models import Document
+from deeprag.evaluation.evidence import bind_sources
+from deeprag.evaluation.multihop import evidence
 from deeprag.experiments.context_replay import BATCHES, batch_rows, summarize
 from deeprag.generation import context, offline
 from deeprag.retrieval.chunks import windows
@@ -74,6 +77,64 @@ def fixture(batch):
     return json.loads(json.dumps(data))
 
 
+def references(ids, facts, chunks=(A, B)):
+    docs = [Document(c.document_title, c.sentences).visible() for c in chunks]
+    refs = [dict(sample_id=sid, document_ids=[d["document_id"] for d in docs],
+                 gold=dict(supporting_facts=facts)) for sid in ids]
+    return bind_sources(refs, docs)
+
+
+def test_pooled_same_sentence_in_another_document_version_is_not_evidence():
+    # Even the cited sentence is identical. Only the rest of the document differs.
+    other, = windows("Atlas", (A.sentences[0], "Another edition.", "Other facts."))
+    data = fixture("p-natural")
+    refs = references(data["ids"], [["Atlas", 0]], (other,))
+    rows = batch_rows(data, "p-natural", refs)
+    row = rows[0]
+    assert row["version_collisions"] == [(A.document_id, 0)]
+    assert row["top"] == 0 and row["per_hop"] == [0, 0]
+    assert all(not row[name]["complete"] for name in ("historical", "v1", "simulated"))
+    assert not any(row["without"].values()) and summarize(rows)["missed"] == 0
+
+    result = data["samples"][0]["result"]
+    for trace in result["traces"]:
+        trace["pool"] = trace["reranked"]
+    catalog = {c.chunk_id: c for c in (A, B, other)}
+    assert evidence(result, catalog, refs[0])["latest_rank"] is None
+    result["ranking"]["order"].append(other.chunk_id)
+    result["traces"][1]["pool"].append([other.chunk_id, 0])
+    ev = evidence(result, catalog, refs[0])
+    assert ev["latest_rank"] == 3 and ev["packing_loss"] == 1
+    assert ev["metrics"]["packed"] == 0
+    result["packed"]["mapping"]["S1"]["document_id"] = other.document_id
+    with pytest.raises(DataError, match="UNMAPPED_EVIDENCE"):
+        evidence(result, catalog, refs[0])
+
+
+def test_unresolved_source_and_changed_support_text_are_not_scored():
+    with pytest.raises(DataError, match="SOURCE_MISMATCH"):
+        bind_sources([dict(document_ids=["absent"], gold=dict(supporting_facts=[["Atlas", 0]]))], [])
+    ref, = references(["one"], [["Atlas", 1]])
+    changed = replace(A, sentences=("One.", "Wrong.", "Three."))
+    with pytest.raises(DataError, match="SOURCE_MISMATCH"):
+        evidence({}, {changed.chunk_id: changed}, ref)
+
+
+def test_grouped_cost_matches_real_renderer_with_escaping_overlap_and_two_digit_ids():
+    hits = list(windows('A "title"', tuple(f'第{i}句 \\ "é"\t' for i in range(12)), size=4, overlap=1))
+    hits.extend(windows("B", ("tail",)))
+    baseline = offline.pack(ITEM, hits, leaders=(hits[0].chunk_id, hits[-1].chunk_id))
+    cost = context.grouped_cost(hits, baseline.request, context.input_tokens(baseline.request))
+    for n in (1, 9, 10, 12, 13):
+        expected = offline.pack(ITEM, hits, budget=1200)
+        keys = [(r["document_id"], r["sent_id"]) for r in expected.mapping.values()][:n]
+        selected = [replace(c, sentence_ids=tuple(i for i in c.sentence_ids if (c.document_id, i) in keys),
+                            sentences=tuple(t for i, t in zip(c.sentence_ids, c.sentences, strict=True)
+                                            if (c.document_id, i) in keys)) for c in hits]
+        rendered = offline.pack(ITEM, selected, fits=context.fits)
+        assert cost(set(keys)) == (rendered.stats["used"], context.input_tokens(rendered.request))
+
+
 def test_regroup_spends_repeated_heading_on_a_whole_line():
     left, = windows("Long title", ("First.", "Second.", "Third."))
     right, = windows("R", ("Other.",))
@@ -87,7 +148,7 @@ def test_regroup_spends_repeated_heading_on_a_whole_line():
     assert new.mapping["S3"]["sent_id"] == 2 and new.mapping["S4"]["chunk_id"] == right.chunk_id
 
 
-def test_only_one_tail_swap_for_missing_bridge_preserves_leaders():
+def test_only_one_tail_swap_for_missing_bridge_preserves_leaders(monkeypatch):
     left, = windows("L", ("First.", "Unrelated filler text.", "More filler text."))
     right, = windows("R", ("Second.",))
     extra, = windows("Atlas", ("Jane directed it.",))
@@ -97,7 +158,17 @@ def test_only_one_tail_swap_for_missing_bridge_preserves_leaders():
     old = offline.pack(ITEM, hits, budget=budget, leaders=leaders)
     assert context.refine(ITEM, hits, old) is old
     binding = dict(status="found", entity="Jane", sources=[dict(document_id=extra.document_id, sent_id=0)])
-    new = context.refine(ITEM, hits, old, binding=binding)
+    from unittest.mock import Mock
+
+    render = Mock(wraps=offline.pack)
+    bound = Mock(wraps=context.input_tokens)
+    monkeypatch.setattr(offline, "pack", render)
+    monkeypatch.setattr(context, "input_tokens", bound)
+    audit = {}
+    new = context.refine(ITEM, hits, old, binding=binding, diagnostics=audit)
+    assert render.call_count == 1 and bound.call_count == 2
+    assert audit["trials"][extra.document_id, 0]["attempts"] == [
+        ((left.document_id, 2), "BUDGET"), ((left.document_id, 1), None)]
     assert [(r["title"], r["sent_id"]) for r in new.mapping.values()] == [
         ("L", 0), ("L", 2), ("R", 0), ("Atlas", 0)]
     assert [r["reason"] for r in new.stats["skipped"]] == ["LOCAL_SWAP"]
@@ -108,7 +179,67 @@ def test_target_exchange_cannot_bypass_input_bound():
     left, = windows("L", ("Lead.", "x" * 950))
     target, = windows("Beta", ("界" * 700,))
     old = offline.pack(ITEM, [left, target], fits=context.fits)
-    assert context.refine(ITEM, [left, target], old, subjects=("Beta",)) is old
+    audit = {}
+    assert context.refine(ITEM, [left, target], old, subjects=("Beta",), diagnostics=audit) is old
+    trial = audit["trials"][target.document_id, 0]
+    assert trial["direct"] == "BUDGET" and trial["outcome"] == "no_fit"
+    assert trial["attempts"] == [((left.document_id, 1), "TOKEN_BOUND")]
+
+
+def single_gap(subjects, filler, sentence, bridge=None):
+    data = fixture("p-equal")
+    result = data["samples"][0]["result"]
+    left, = windows("L", ("Lead.", filler))
+    target, = windows("T", (sentence, bridge) if bridge else (sentence,))
+    binding = None
+    if bridge:
+        binding = dict(status="found", entity="Jane", sources=[dict(document_id=target.document_id, sent_id=1)])
+    hits = [left, target]
+    ids = [c.chunk_id for c in hits]
+    result.update(traces=[dict(query=ITEM.question, chunks={c.chunk_id: c.visible() for c in hits},
+                               reranked=[[cid, 1] for cid in ids])],
+                  ranking=dict(order=ids, origins={cid: [dict(hop=1, rank=i)] for i, cid in enumerate(ids, 1)}),
+                  packed=asdict(offline.pack(ITEM, hits, fits=context.fits)),
+                  plan=dict(subjects=subjects), binding=binding)
+    refs = references(data["ids"], [["T", 0]], hits)
+    return batch_rows(json.loads(json.dumps(data)), "p-equal", refs)
+
+
+def test_hypothetical_swap_uses_target_eligibility_before_the_actual_bridge_swap():
+    # Each candidate fits in place of the filler, but the two cannot fit together.
+    rows = single_gap(["T"], "x" * 1150, "Target fact. " * 50, bridge="Jane directed T. " * 40)
+    report = summarize(rows)
+    counts = report["repairs"]
+    assert report["swaps"] == counts["attempts"] == 1 and report["recovered"] == 0
+    assert counts["missed_kinds"] == {"ordinary": 1}
+    assert counts["missed_outcomes"] == {"ineligible": 1}
+    assert counts["single_gap_rows"] == {"eligible": 1}
+
+
+def test_historical_token_skip_is_not_a_character_limit_or_a_feasible_swap():
+    rows = single_gap(["T"], "Short.", "界" * 700)
+    report = summarize(rows)
+    counts = report["repairs"]
+    assert counts["historical_limits"] == counts["direct_limits"] == {"TOKEN_BOUND": 1}
+    assert counts["swap_limits"] == report["simulated"]["omissions"] == {"TOKEN_BOUND": 1}
+    assert counts["single_gap_rows"] == {"budget": 1} and counts["gold_fits"] == 0
+
+
+@pytest.mark.parametrize("subjects,outcome,opportunity", [
+    ([], "ineligible", "ineligible"),
+    (["T", "L"], "no_tail", "protected_only"),
+    (["T"], "swapped", "eligible"),
+])
+def test_single_gap_diagnostics_distinguish_policy_from_budget(subjects, outcome, opportunity):
+    rows = single_gap(subjects, "x" * 1150, "The missing fact is in this document.")
+    report = summarize(rows)
+    counts = report["repairs"]
+    assert counts["historical_limits"] == {"BUDGET": 1}
+    assert counts["single_gap_rows"] == {opportunity: 1}
+    assert counts["missed_outcomes"] == {outcome: 1} and counts["gold_fits"] == 1
+    assert counts["attempts"] == report["swaps"] == report["recovered"] == int(outcome == "swapped")
+    assert rows[0]["repairs"]["protection"][0]["reasons"][0] == "first"
+    json.dumps(rows)
 
 
 def test_bridge_repair_already_covers_target_without_evicting_a_tail():
@@ -131,7 +262,8 @@ def test_pairing_fixed_denominator_and_label_isolation(batch):
     data = fixture(batch)
 
     def run(facts):
-        refs = [dict(sample_id=sid, gold=dict(supporting_facts=facts)) for sid in data["ids"]]
+        other, = windows("Other", ("Unknown.", "Elsewhere."))
+        refs = references(data["ids"], facts, (A, B, other))
         return batch_rows(data, batch, refs)
 
     rows = run([["Atlas", 1], ["Jane", 1]])

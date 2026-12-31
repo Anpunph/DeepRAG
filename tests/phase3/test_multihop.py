@@ -11,6 +11,8 @@ import numpy as np
 import pytest
 
 from deeprag.data.contracts import DataError, digest, sample_id
+from deeprag.data.models import Document
+from deeprag.evaluation.evidence import bind_sources
 from deeprag.generation.offline import QuestionInput
 from deeprag.multihop import (
     Batch, Budget, Bundle, Cap, Exact, HopContext, HopTrace, Resources, Trial,
@@ -118,9 +120,12 @@ def execute(batch, pair, fake, **kwargs):
 
 def gold(kind):
     docs = PEAKS if kind == "comparison" else BOOKS
-    return dict(original_id="one", sample_id=sample_id("one"),
-                gold=dict(answer="Mount Ember" if kind == "comparison" else "Lume",
-                          supporting_facts=[[title, 0] for title, _ in docs[:2]]))
+    visible = [Document(title, (sentence,)).visible() for title, sentence in docs]
+    row = dict(original_id="one", sample_id=sample_id("one"),
+               document_ids=[d["document_id"] for d in visible],
+               gold=dict(answer="Mount Ember" if kind == "comparison" else "Lume",
+                         supporting_facts=[[title, 0] for title, _ in docs[:2]]))
+    return bind_sources([row], visible)[0]
 
 
 @pytest.mark.parametrize("kind,protocol", [("bridge", "Distractor"), ("comparison", "Pooled")])

@@ -3,13 +3,15 @@ from dataclasses import dataclass
 from statistics import fmean
 
 from deeprag.data.contracts import DataError, digest
+from deeprag.data.visible import _validate
 from deeprag.generation.offline import PACKING, Packed, QuestionInput, pack
 from deeprag.retrieval.chunks import Chunk
 from deeprag.retrieval.order import RERANK, Parent, validate_order
 
+from .hotpot import _resolve
 from .hybrid import LANES, tier
 from .paired import ratio
-from .retrieval import Reference
+from .retrieval import Reference, original_documents, resolve_fact
 
 EDGES = (("bm25", "union"), ("dense", "union"), ("union", "pool"),
          ("pool", "E3"), ("pool", "E4"), ("E3", "packed3"), ("E4", "packed4"))
@@ -43,6 +45,39 @@ def sentence_map(chunks: list[Chunk]) -> dict:
             if texts.setdefault(key, text) != text:
                 raise DataError("CONFLICTING_SENTENCE")
     return texts
+
+
+def bind_sources(rows: list[dict], documents: list[dict]) -> list[dict]:
+    """Join frozen A03 projection IDs to A04 document versions, never to the hit list."""
+    projections = {}
+    for doc in documents:
+        _validate(doc, "documents")
+        projections[doc["document_id"]] = doc
+
+    result = []
+    for row in rows:
+        originals = original_documents(row, projections)
+        support = []
+        for title, i in row["gold"]["supporting_facts"]:
+            version, texts = resolve_fact(originals, title, i)
+            support.append((version, i, texts[i]))
+        result.append(dict(row, support=support))
+    return result
+
+
+def support_keys(row: dict, texts: dict) -> set:
+    if not row.get("support"):
+        raise DataError("NO_REFERENCE")
+    gold = {(doc, i): text for doc, i, text in row["support"]}
+    if any(texts[k] != gold[k] for k in gold.keys() & texts.keys()):
+        raise DataError("SOURCE_MISMATCH")
+    return set(gold)
+
+
+def mapped_keys(mapping: dict, catalog: dict) -> set:
+    if any(_resolve(r, catalog) is None for r in mapping.values()):
+        raise DataError("UNMAPPED_EVIDENCE")
+    return {(r["document_id"], r["sent_id"]) for r in mapping.values()}
 
 
 def first_hits(chunks: list[Chunk], reference: Reference) -> dict:

@@ -4,6 +4,8 @@ from pathlib import Path
 
 from deeprag.data.contracts import DataError, canonical, digest
 from deeprag.evaluation import hotpot
+from deeprag.evaluation.evidence import mapped_keys, sentence_map, support_keys
+from deeprag.evaluation.paired import _covered
 from deeprag.generation import offline, qwen
 from deeprag.config import CONFIGS, SETTINGS
 from deeprag.generation.budget import usage_of
@@ -290,19 +292,18 @@ def _rebuild(bundle: Bundle) -> tuple[dict, dict]:
     return saved, catalog
 
 
-def _evidence(saved: dict, catalog: dict, gold: list) -> dict:
-    targets = {tuple(pair) for pair in gold[0]["supporting_facts"]}
+def _evidence(saved: dict, catalog: dict, reference: dict) -> dict:
+    targets = support_keys(reference, sentence_map(catalog.values()))
 
     def found(keys) -> set:
-        return targets & {(catalog[k].document_title, i)
-                          for k in keys for i in catalog[k].sentence_ids}
+        return targets & _covered(catalog, keys)
 
     seen, gains = set(), []
     for t in saved["traces"]:
         current = found(k for k, _ in t["reranked"])
         gains.append({"added": len(current - seen), "repeated": len(current & seen)})
         seen.update(current)
-    visible = targets & {(r["title"], r["sent_id"]) for r in saved["packed"]["mapping"].values()}
+    visible = targets & mapped_keys(saved["packed"]["mapping"], catalog)
     top = found(saved["ranking"]["order"][:10])
     if not visible <= top <= seen or sum(g["added"] for g in gains) != len(seen):
         raise DataError("EVIDENCE_CONSERVATION")
@@ -318,7 +319,7 @@ def _evaluate(bundle: Bundle, reference: dict) -> dict:
     official, gold, citations = hotpot.export(
         [reference], [saved["prediction"]], {sample: saved["packed"]["mapping"]}, {sample: catalog})
     return dict(official=official, gold=gold, citations=citations,
-                diagnostics=hotpot.diagnose(official, gold), evidence=_evidence(saved, catalog, gold))
+                diagnostics=hotpot.diagnose(official, gold), evidence=_evidence(saved, catalog, reference))
 
 
 def score(bundle: Bundle, reference: dict, scorer: Path) -> Bundle:
