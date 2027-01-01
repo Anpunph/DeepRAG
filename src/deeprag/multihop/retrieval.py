@@ -20,7 +20,7 @@ from deeprag.retrieval.lite import Lite
 
 from .calls import Gateway
 from .ledger import Cap
-from .profile import Scope, Trial
+from .profile import E7, Scope, Trial
 
 
 class ScopedBM25:
@@ -109,7 +109,8 @@ class HopTrace:
     work: dict
 
     def validate(self) -> None:
-        if (self.hop not in (1, 2) or self.depth not in (25, 50)
+        if (self.hop not in (1, 2, 3) or self.depth not in (25, 50, E7["e7_equal"])
+                or self.hop == 3 and self.decision.get("source") != "feedback"
                 or self.query != self.decision["query"] or self.vector["query"] != digest(self.query)
                 or self.vector["key"] != embedding.vector_key("query", self.query,
                                                              self.versions["namespace"])):
@@ -175,6 +176,8 @@ async def retrieve_hop(query: QueryDecision, scope: Scope, ctx: HopContext) -> H
     step = f"retrieve_{ctx.number}"
     if (type(query) is not QueryDecision or query.stop_reason or not query.query
             or not 1 <= ctx.number <= trial.hops or scope != trial.scope
+            or ctx.number == 3 and query.source != "feedback"
+            or query.source == "feedback" and (trial.arm not in E7 or ctx.number == 1)
             or digest(journal.node(step + "_decision", ctx.parent)) != digest(asdict(query))):
         raise DataError("UNAPPROVED_QUERY")
     resources.check(trial, gateway)

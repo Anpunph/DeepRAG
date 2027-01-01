@@ -13,7 +13,7 @@ from deeprag.query import BindingResult, Plan, QueryContext, QueryDecision, Wind
 from deeprag.query.constraints import contains, normalize, safe
 from deeprag.retrieval.bm25 import tokenize
 
-from .profile import ADAPTIVE, E6_V2, Trial
+from .profile import ADAPTIVE, E6_V2, E7, Trial
 from .retrieval import HopContext, HopTrace, retrieve_hop
 from .runner import Execution, answer, bind_bridge, delivery, original, pack_traces
 
@@ -93,7 +93,7 @@ async def _route(state: State, runtime: Runtime[Execution]) -> dict:
             and trial.item.question.removeprefix("Uppercase: ").strip()):
         return dict(route="direct", route_reason="INPUT_TRANSFORM", pending=(), stop="DIRECT")
 
-    if trial.arm in E6_V2 and _single_lookup(trial.item.question):
+    if trial.arm in (*E6_V2, *E7) and _single_lookup(trial.item.question):
         return dict(route="single", route_reason="SINGLE_LOOKUP", pending=(1,),
                     parent=ctx.root, decisions=[original(trial)])
 
@@ -129,7 +129,7 @@ async def _retrieve(state: State, runtime: Runtime[Execution]) -> dict:
 async def _advance(state: State, runtime: Runtime[Execution]) -> dict:
     """Only observable retrieval progress can release a second query."""
     trial, traces = state["trial"], state["traces"]
-    v2 = trial.arm in E6_V2
+    v2 = trial.arm in (*E6_V2, *E7)
     step, last = len(traces), traces[-1]
     pending = state["pending"]
     seen = state["progress"][-1]["seen"] if state["progress"] else ()
@@ -139,7 +139,7 @@ async def _advance(state: State, runtime: Runtime[Execution]) -> dict:
         event = dict(hop=step, seen=seen, pending=pending, reason=reason)
         return dict(updates, pending=pending, progress=[*state["progress"], event], stop=stop)
 
-    if step >= trial.hops:
+    if step >= min(2, trial.hops):
         # The last independent or filled query has run. No further extraction or dispatch.
         pending = ()
         return record("SECOND_QUERY_EXECUTED", stop="ROUND_LIMIT")
@@ -220,18 +220,24 @@ async def _answer(state: State, runtime: Runtime[Execution]) -> dict:
     return dict(output=await answer(runtime.context.gateway, state["packed"], state["parent"]))
 
 
-def _graph():
-    graph = StateGraph(State, context_schema=Execution)
+def retrieval_graph(schema):
+    """Share only the original route and at most two planned retrievals."""
+    graph = StateGraph(schema, context_schema=Execution)
     graph.add_node("route", _route)
     graph.add_node("retrieve", _retrieve)
     graph.add_node("advance", _advance)
-    graph.add_node("pack", _pack)
-    graph.add_node("answer", _answer)
     graph.add_edge(START, "route")
     graph.add_conditional_edges("route", lambda s: s["route"],
                                 {"direct": "answer", "single": "retrieve", "multi": "retrieve"})
     graph.add_edge("retrieve", "advance")
     graph.add_conditional_edges("advance", lambda s: bool(s["stop"]), {True: "pack", False: "retrieve"})
+    return graph
+
+
+def _graph():
+    graph = retrieval_graph(State)
+    graph.add_node("pack", _pack)
+    graph.add_node("answer", _answer)
     graph.add_edge("pack", "answer")
     graph.add_edge("answer", END)
     return graph.compile()

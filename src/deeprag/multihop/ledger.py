@@ -11,9 +11,11 @@ from typing import Iterator
 from deeprag.config import B03_ROOT, SETTINGS
 from deeprag.data.contracts import DataError, canonical, digest, outside_repo
 from deeprag.experiments.ledger import exclusive
-from deeprag.generation.budget import BLOCKING
+from deeprag.generation.budget import BLOCKING, Usage, charge
 
-from .profile import ADAPTIVE, ARMS, E5_V2, PATHS, SERVICES, Profile, Trial, configuration, profile
+from .profile import (
+    ADAPTIVE, ARMS, E5_V2, E7, FEEDBACK_TASKS, PATHS, SERVICES, Profile, Trial, configuration, profile,
+)
 
 # Run identity lives here, independently of any export destination.
 REGISTRY = B03_ROOT / "runs" / "p303-mock-v1"
@@ -35,6 +37,15 @@ class Cap:
 
 
 def quota(arm: str, service: str) -> Cap:
+    if arm in E7:
+        # Plan, bridge, gap query, two assessments, two answers and two verifications.
+        # Account for one safe retry per operation, including the third retrieval.
+        chat = Usage(7 * 4096 + 2 * SETTINGS.llm.max_input_tokens, 0, 9 * 522, None)
+        llm = Cap(9, chat.total, 0, charge(SETTINGS.llm, chat))
+        pairs = 3 * E7[arm]
+        return {"llm": llm, "embedding": Cap(3, 3 * 149, 0, 0),
+                "reranker": Cap(3, 512 * pairs, pairs, 0),
+                "all": Cap(15, llm.tokens + 3 * 149 + 512 * pairs, pairs, llm.nominal)}[service].times(2)
     # Equal-budget arms receive identical limits. Stage gates still forbid borrowing.
     pairs = 200 if arm in ("e5_natural", "e5_raw", "e6_natural", "e5_v2_natural", "e6_v2_natural") else 100
     return {"llm": Cap(6, 23612, 0, 248404000),
@@ -51,16 +62,18 @@ class Budget:
     seconds: int
 
     @classmethod
-    def synthetic(cls, count: int, seconds: int = 300) -> "Budget":
-        return cls(quota("e5_natural", "all").times(count),
-                   {s: quota("e5_natural", s).times(count) for s in PATHS},
-                   {a: quota(a, "all").times(count) for a in (*ARMS, *ADAPTIVE, *E5_V2)},
+    def synthetic(cls, count: int, seconds: int = 300, *, feedback: bool = False) -> "Budget":
+        largest = "e7_natural" if feedback else "e5_natural"
+        arms = (*ARMS, *ADAPTIVE, *E5_V2, *(E7 if feedback else ()))
+        return cls(quota(largest, "all").times(count),
+                   {s: quota(largest, s).times(count) for s in PATHS},
+                   {a: quota(a, "all").times(count) for a in arms},
                    seconds)
 
     def validate(self) -> None:
         if (type(self.seconds) is not int or self.seconds <= 0
                 or self.services.keys() != PATHS.keys()
-                or not set(ARMS) <= self.arms.keys() <= set(ARMS + ADAPTIVE + E5_V2)
+                or not set(ARMS) <= self.arms.keys() <= set((*ARMS, *ADAPTIVE, *E5_V2, *E7))
                 or any(type(c) is not Cap for c in
                        [self.total, *self.services.values(), *self.arms.values()])):
             raise DataError("INVALID_BUDGET")
@@ -167,7 +180,7 @@ class Batch:
         members, scopes, questions = {}, {}, {}
         for trial, index in entries:
             trial.validate(index, p)
-            if trial.arm in (*ADAPTIVE, *E5_V2) and trial.arm not in budget.arms:
+            if trial.arm in (*ADAPTIVE, *E5_V2, *E7) and trial.arm not in budget.arms:
                 raise DataError("INVALID_BUDGET")
             scope = trial.scope
             group = scope.split, scope.protocol, scope.owner
@@ -353,7 +366,7 @@ class Journal:
 
     def reserve(self, step: str, task: str, request: str, parent: str, limit: Cap,
                 cache: str | None) -> dict:
-        if task not in SERVICES:
+        if task not in SERVICES or task in FEEDBACK_TASKS and self.trial.arm not in E7:
             raise DataError("UNAPPROVED_TASK")
         if task in ("embed", "rerank"):
             if step not in [f"retrieve_{i}" for i in range(1, self.trial.hops + 1)]:
@@ -362,7 +375,7 @@ class Journal:
             if ((task == "embed" and (limit.pairs or limit.tokens > 149))
                     or task == "rerank" and not 1 <= limit.pairs <= depth):
                 raise DataError("STEP_BUDGET")
-        elif step != task or task != "answer" and self.trial.hops != 2:
+        elif step != task or task != "answer" and self.trial.hops < 2:
             raise DataError("UNAPPROVED_STEP")
         if limit.requests != 1 or not limit.tokens:
             raise DataError("INVALID_RESERVATION")

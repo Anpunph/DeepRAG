@@ -13,12 +13,18 @@ from deeprag.experiments.rerank_calls import usage as rerank_usage
 from deeprag.generation import qwen
 from deeprag.generation.budget import Usage, charge, usage_of
 from deeprag.generation.offline import _object, _reject_constant
-from deeprag.query.tasks import _BRIDGE_SCHEMA, _DECOMPOSITION, _validate
+from deeprag.query.tasks import (
+    _BRIDGE_SCHEMA, _DECOMPOSITION, _FEEDBACK_SCHEMA, _FINDING, _VERIFICATION, _list, _record, _validate,
+)
 from deeprag.retrieval import embedding, rerank
 from deeprag.retrieval.dense import sha
 
 from .ledger import Cap, Journal
 from .profile import PATHS, SERVICES
+
+_STRUCTURED = {"plan": _DECOMPOSITION, "bridge": _BRIDGE_SCHEMA,
+               "evidence": _record(checks=_list(_FINDING, 1, 3)),
+               "verification": _VERIFICATION, "feedback": _FEEDBACK_SCHEMA}
 
 
 def _usage(task: str, data: dict) -> tuple[int, int]:
@@ -61,8 +67,9 @@ def _project(task: str, data: dict, pairs: int, bound: int, output: int) -> dict
     if message.finish_reason == "stop":
         try:
             parsed = json.loads(content, object_pairs_hook=_object, parse_constant=_reject_constant)
-            if task in ("plan", "bridge"):
-                _validate(parsed, _DECOMPOSITION if task == "plan" else _BRIDGE_SCHEMA)
+            kind = task.removesuffix("_after")
+            if kind in _STRUCTURED:
+                _validate(parsed, _STRUCTURED[kind])
             elif not isinstance(parsed, dict) or parsed.keys() - {"answer", "citations"}:
                 content = "{}"
         except DataError:
@@ -80,13 +87,16 @@ def _project(task: str, data: dict, pairs: int, bound: int, output: int) -> dict
 
 def chat_limit(task: str, body: bytes) -> tuple[Cap, int, int]:
     obj = json.loads(body)
-    names = {"plan": ("plan_v2",), "bridge": ("bridge_v1",), "answer": ("answer_citations",)}[task]
+    kind = task.removesuffix("_after")
+    names = {"plan": "plan_v2", "bridge": "bridge_v1", "answer": "answer_citations",
+             "evidence": "evidence_v1", "verification": "verification_v1", "feedback": "feedback_v1"}
     model = SETTINGS.llm
-    if (obj["response_format"]["json_schema"]["name"] not in names or obj["model"] != model.model
+    if (kind not in names or obj["response_format"]["json_schema"]["name"] != names[kind]
+            or obj["model"] != model.model
             or obj["enable_thinking"] is not False or obj["stream"] is not False):
         raise DataError("WRONG_TASK")
     output = obj["max_completion_tokens"]
-    answer = task == "answer"
+    answer = kind == "answer"
     bound = qwen.input_bound(obj) if answer else len(body) + 128
     if bound > (2048 if answer else 4096) or not 1 <= output <= 512:
         raise DataError("INPUT_LIMIT")
