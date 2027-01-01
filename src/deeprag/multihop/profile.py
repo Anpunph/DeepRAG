@@ -18,8 +18,11 @@ ARMS = ("e4_natural", "e5_natural", "e4_equal", "e5_equal")
 E5_V2 = ("e5_v2_natural", "e5_v2_equal")
 E6_V2 = ("e6_v2_natural", "e6_v2_equal")
 ADAPTIVE = ("e6_natural", "e6_equal", *E6_V2)
+E7 = {"e7_natural": 50, "e7_equal": 50 // 3}
+FEEDBACK_TASKS = ("evidence", "verification", "feedback", "evidence_after",
+                  "answer_after", "verification_after")
 SERVICES = {"plan": "llm", "bridge": "llm", "answer": "llm",
-            "embed": "embedding", "rerank": "reranker"}
+            "embed": "embedding", "rerank": "reranker", **dict.fromkeys(FEEDBACK_TASKS, "llm")}
 PATHS = {"llm": "/chat/completions", "embedding": "/embeddings", "reranker": "/rerank"}
 
 
@@ -51,12 +54,16 @@ class Profile:
         return self.e5_natural
 
     def accepts(self, arm: str) -> bool:
+        if arm in E7:
+            return self.version == "p303-mock-v1" and self.mode == "mock"
         return arm in ARMS or (self.version.startswith("p306-")
                                and arm in (*ADAPTIVE, *E5_V2, "e5_raw"))
 
     def depth(self, arm: str) -> int:
         if not self.accepts(arm):
             raise DataError("INVALID_ARM")
+        if arm in E7:
+            return E7[arm]
         # All two-hop variants reserve the same depth, even on early exit.
         return getattr(self, arm.replace("e6_", "e5_").replace("e5_v2_", "e5_"))
 
@@ -157,13 +164,16 @@ class Trial:
 
     @property
     def hops(self) -> int:
+        if self.arm in E7:
+            return 3
         return 2 if self.arm.startswith(("e5_", "e6_")) else 1
 
     def validate(self, index: DenseIndex, p: Profile) -> None:
         if (type(self.item) is not QuestionInput or type(self.scope) is not Scope
                 or self.meter not in ("synthetic", "pinned")
                 or self.backend not in ("exact", "lite") or not p.accepts(self.arm)
-                or self.scope.protocol == "Mixed" and p.version not in ("p306-mock-v1", "p306-live-v1")):
+                or self.scope.protocol == "Mixed" and self.arm not in E7
+                and p.version not in ("p306-mock-v1", "p306-live-v1")):
             raise DataError("INVALID_TRIAL")
         PlanRequest(self.item.question)
         if (scope_for(self.scope.split, self.scope.protocol, self.item.sample_id, index.chunks)
