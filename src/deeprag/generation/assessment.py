@@ -37,14 +37,21 @@ class Assessment:
         return tuple(c for c in self.checks if c.kind != "supported")
 
 
-def _visible_lines(packed: Packed) -> dict[str, str]:
+def visible_lines(packed: Packed) -> dict[str, str]:
     """Check local source bindings without loading the corpus or exposing the map."""
+    request = packed.request
+    if not isinstance(packed.mapping, dict) or set(request.allowed) != packed.mapping.keys():
+        raise DataError("VISIBLE_ID_MISMATCH")
+    if not request.context and not request.allowed:
+        return {}
+    # Reuse the answer projection's marker and context checks without dispatch.
+    qwen.build_request(request, SETTINGS)
     if ("context_digest" in packed.stats
-            and packed.stats["context_digest"] != digest(packed.request.context)):
+            and packed.stats["context_digest"] != digest(request.context)):
         raise DataError("UNMAPPED_EVIDENCE")
     lines, chunks, seen = {}, {}, set()
     heading = None
-    for line in packed.request.context.split("\n"):
+    for line in request.context.split("\n"):
         marker = re.fullmatch(r"\[(S[0-9]+)\] (.*)", line)
         if not marker:
             heading = line
@@ -69,6 +76,9 @@ def _visible_lines(packed: Packed) -> dict[str, str]:
         lines[ref] = text
     if "packed" in packed.stats and list(chunks) != packed.stats["packed"]:
         raise DataError("UNMAPPED_EVIDENCE")
+    # Two editions may have the same title and sentence, but only one copy fit.
+    if any((row["document_id"], row["sent_id"]) in seen for row in packed.stats.get("skipped", ())):
+        raise DataError("UNMAPPED_EVIDENCE")
     return lines
 
 
@@ -77,9 +87,8 @@ def _claim_key(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", text.replace("\u200e", "")).split())
 
 
-def _finding(row, target, question, lines):
-    if row["target"] != target:
-        raise DataError("CHECK_TARGET_MISMATCH")
+def grounded_citations(row, lines):
+    """Validate judge quotes within the caller's allowed evidence subset."""
     kind = row["finding"]
     citations = row["citations"]
     refs = tuple(c["ref"] for c in citations)
@@ -88,14 +97,21 @@ def _finding(row, target, question, lines):
         raise DataError("INVALID_REFERENCE")
     if any(quote not in lines[ref] for ref, quote in zip(refs, quotes, strict=True)):
         raise DataError("QUOTE_MISMATCH")
-    if kind == "supported" and not refs:
+    if kind in ("supported", "partial", "contradicted") and not refs:
         raise DataError("MISSING_SUPPORT")
     if kind == "conflict":
         # Two copies of one sentence cannot establish opposing claims.
         if (len({_claim_key(lines[r]) for r in refs}) < 2
                 or len({_claim_key(q) for q in quotes}) < 2):
             raise DataError("MISSING_CONFLICT_SIDES")
-    return Finding(target, question, kind, row["detail"], refs, quotes)
+    return refs, quotes
+
+
+def _finding(row, target, question, lines):
+    if row["target"] != target:
+        raise DataError("CHECK_TARGET_MISMATCH")
+    refs, quotes = grounded_citations(row, lines)
+    return Finding(target, question, row["finding"], row["detail"], refs, quotes)
 
 
 async def assess(packed: Packed, tasks: OfflineTasks, plan: Plan | None = None) -> Assessment:
@@ -112,16 +128,12 @@ async def assess(packed: Packed, tasks: OfflineTasks, plan: Plan | None = None) 
         steps = tuple(s.raw for s in plan.steps)
     questions = (request.question, *steps)
     targets = ("Q", "1", "2")[:len(questions)]
-    if not isinstance(packed.mapping, dict) or set(request.allowed) != packed.mapping.keys():
-        raise DataError("VISIBLE_ID_MISMATCH")
-    if not request.context and not request.allowed:
+    lines = visible_lines(packed)
+    if not lines:
         checks = tuple(Finding(t, q, "empty", "No visible evidence.", (), ())
                        for t, q in zip(targets, questions, strict=True))
         return Assessment("insufficient", checks, None)
 
-    # Reuse the answer projection's marker and context checks, without sending an answer request.
-    qwen.build_request(request, SETTINGS)
-    lines = _visible_lines(packed)
     result = await tasks.exchange(EvidenceRequest(request.question, steps, request.context))
     if result.error:
         return Assessment("error", (), result.receipt, result.error)

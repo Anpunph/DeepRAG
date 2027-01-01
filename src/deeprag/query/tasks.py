@@ -61,6 +61,16 @@ property, time and scope. Respect unit case and conversions. Cite both sides.
 Else mark supported or name the missing entity, attribute, relation or chain. Keep detail brief.
 Cite each needed fact by S ID and a short exact contiguous quote from its sentence body.
 Preserve case, spaces and marks. Gaps may use []."""
+_VERIFY = _SYSTEM + """Check the answer to the question using only the cited sentences.
+Split the answer in order into factual claims. Copy each claim verbatim, keeping punctuation
+and qualifiers. Together they must reproduce the full answer except intervening whitespace.
+Interpret fragments and yes/no in question context. Neither question nor answer is evidence.
+Use supported for joint proof by any valid path, including grounded aliases. Check identity,
+relation direction, comparison, time, negation and units. A shared name alone proves no link.
+Use chain for a missing link, partial for incomplete support, unsupported for no basis,
+contradicted for direct counterevidence, conflict for incompatible relevant sources.
+Give a brief basis or precise gap. Cite the needed S IDs with short exact contiguous body
+quotes, preserving case, spaces and marks. Cite both sides of a conflict. Never fix the answer."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +94,23 @@ class EvidenceRequest:
                 or any(type(q) is not str or not q.strip() or len(q) > 512 for q in self.subquestions)
                 or type(self.evidence) is not str or not self.evidence.strip() or len(self.evidence) > 1200):
             raise DataError("UNSAFE_EVIDENCE_INPUT")
+
+
+def has_text(value: object) -> bool:
+    """Ignore whitespace and the corpus's left-to-right mark when checking for blank text."""
+    return type(value) is str and bool(value.replace("\u200e", "").strip())
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationRequest:
+    question: str
+    answer: str
+    evidence: str
+
+    def __post_init__(self) -> None:
+        EvidenceRequest(self.question, (), self.evidence)
+        if not has_text(self.answer):
+            raise DataError("MISSING_ANSWER")
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,11 +190,16 @@ _CANDIDATE = _record(entity=_text(120), relation=_text(160),
                      refs=_list(_text(32), 1, 30, unique=True))
 _BRIDGE_SCHEMA = _record(status=_text(10, enum=["found", "missing", "ambiguous"]),
                          candidates=_list(_CANDIDATE, 0, 8))
+_CITATIONS = _list(_record(ref=_text(32), quote=_text(160)), 0, 30)
 _FINDING = _record(target=_text(1, enum=["Q", "1", "2"]),
                    finding=_text(10, enum=["supported", "entity", "attribute", "relation",
                                            "chain", "conflict"]),
-                   detail=_text(256),
-                   citations=_list(_record(ref=_text(32), quote=_text(160)), 0, 30))
+                   detail=_text(256), citations=_CITATIONS)
+_CLAIM = _record(claim=_text(4096),
+                 finding=_text(12, enum=["supported", "partial", "unsupported", "chain",
+                                         "contradicted", "conflict"]),
+                 detail=_text(256), citations=_CITATIONS)
+_VERIFICATION = _record(claims=_list(_CLAIM, 1, 512))
 
 
 def _validate(value: object, spec: dict, field: str = "") -> None:
@@ -185,8 +217,8 @@ def _validate(value: object, spec: dict, field: str = "") -> None:
         if spec["uniqueItems"] and len(set(value)) != len(value):
             raise DataError("DUPLICATE_REFERENCE")
     elif spec["type"] == "string":
-        if (type(value) is not str or not value.replace("\u200e", "").strip()
-                or not (printable_evidence(value) if field == "quote" else value.isprintable())
+        if (not has_text(value)
+                or not (printable_evidence(value) if field in ("quote", "claim") else value.isprintable())
                 or len(value) > spec["maxLength"]
                 or "enum" in spec and value not in spec["enum"]):
             raise DataError("INVALID_STRING")
@@ -217,7 +249,7 @@ def _qwen_schema(value):
     return value
 
 
-def prepare(request: PlanRequest | BridgeRequest | EvidenceRequest, profiles: Profiles,
+def prepare(request: PlanRequest | BridgeRequest | EvidenceRequest | VerificationRequest, profiles: Profiles,
             model: LLM) -> tuple[bytes, tuple, Profile, dict]:
     """Pure request construction shared by dispatch and disconnected verification."""
     if type(request) is PlanRequest:
@@ -233,6 +265,9 @@ def prepare(request: PlanRequest | BridgeRequest | EvidenceRequest, profiles: Pr
         count = 1 + len(request.subquestions)
         schema = _record(checks=_list(_FINDING, count, count))
         visible = asdict(request)
+    elif type(request) is VerificationRequest:
+        task = Profile("verification-v1", "verification-prompt-v1", "verification-limits-v1", 4096, 512)
+        prompt, schema, visible = _VERIFY, _VERIFICATION, asdict(request)
     else:
         raise DataError("UNSAFE_REQUEST")
     wire_schema = _qwen_schema(schema)
@@ -265,7 +300,7 @@ class OfflineTasks:
             raise DataError("INVALID_PLANNING_PROFILE")
         self._settings, self.profiles, self._mock = settings, _profiles(folder), mock
 
-    async def exchange(self, request: PlanRequest | BridgeRequest | EvidenceRequest) -> Result:
+    async def exchange(self, request: PlanRequest | BridgeRequest | EvidenceRequest | VerificationRequest) -> Result:
         model = self._settings.llm
         payload, identity, task, schema = prepare(request, self.profiles, model)
         bound = identity[-1]
