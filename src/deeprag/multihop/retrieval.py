@@ -109,7 +109,7 @@ class HopTrace:
     work: dict
 
     def validate(self) -> None:
-        if (self.hop not in (1, 2, 3) or self.depth not in (25, 50, E7["e7_equal"])
+        if (self.hop not in (1, 2, 3) or self.depth not in (25, 50, E7["e7_equal"][self.hop - 1])
                 or self.hop == 3 and self.decision.get("source") != "feedback"
                 or self.query != self.decision["query"] or self.vector["query"] != digest(self.query)
                 or self.vector["key"] != embedding.vector_key("query", self.query,
@@ -184,10 +184,10 @@ async def retrieve_hop(query: QueryDecision, scope: Scope, ctx: HopContext) -> H
     if ctx.sparse.index.version != resources.index.version:
         raise DataError("WRONG_SCOPE")
     text, qid = query.query, digest(query.query)
-    strategy = profile.strategy(trial.arm)
+    strategy = profile.strategy(trial.arm, ctx.number)
     depth = strategy.pool_size
     index = resources.index
-    namespace = digest([profile.version, profile.space, trial.arm, trial.meter, depth, scope.identity,
+    namespace = digest([profile.version, profile.space, trial.arm, trial.meter, E7.get(trial.arm, depth), scope.identity,
                         index.version, "verbatim-v1"])
     vector_key = embedding.vector_key("query", text, namespace)
     parent = digest([ctx.parent, asdict(query), vector_key])

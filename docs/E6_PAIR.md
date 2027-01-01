@@ -1,4 +1,4 @@
-# Phase 4 E6 与 E6-v2 配对命令
+# Development 配对命令
 
 在仓库根目录的 Linux Bash 中设置运行环境。
 
@@ -62,3 +62,54 @@ e6_pair_batch run "$BATCH" --approved-binding "$APPROVED" --confirmed-free-data
 ```
 
 结果包在 `$ROOT/acceptance/e6-v2-pairs/<批次名>.json`，评分汇总在同一目录下的 `evaluation/summary.json`。
+
+## 4. E7 四批配对
+
+使用页首的 Linux Bash 环境。以下离线验收用合成题和 MockTransport，`--data-root` 提供固定版本的 HotpotQA 官方脚本。无需模型凭据或建库。
+
+```bash
+"$PY" -m pytest -q -rs -p no:cacheprovider --data-root "$ROOT" \
+  tests/phase5/test_e7_pair.py tests/phase5/test_feedback.py \
+  tests/phase4/test_adaptive.py::test_v2_pair_fallback_fusion_resume_and_score \
+  tests/phase4/test_e6_pair.py::test_four_batches_use_runner_quotas
+```
+
+该组覆盖原生文件锁、隔离 BM25、四批封存及官方复算、首对样本失败与补检中断续跑、等预算满池和旧配对回归。检索使用 Exact，已有 Lite 集合和分词器由下面的 `plan` 只读核对。
+
+### 预检与后续运行
+
+沿用第 2 节的资产路径、部署版本与时限变量。选择 `--e7` 后对照臂为 E6-v2。预检输出各批的 `binding` 和预算。
+
+```bash
+e7_pair_batch() {
+  local action=$1 batch=$2 lite
+  shift 2
+  if [[ $batch == p-* ]]; then lite=$P_LITE; else lite=$D_LITE; fi
+  "$PY" -m deeprag.experiments.e6_pair --e7 "$action" "$batch" \
+    --lite "$lite" \
+    --encoder "$ROOT/acceptance/p201-1uBAJHD4/tokenizer.json" \
+    --scorer "$ROOT/acceptance/p204-tJRCwI9G/tokenizer.json" \
+    --embedding-revision "$ENC_REV" --rerank-revision "$RANK_REV" \
+    --seconds "$LIMIT_SECONDS" "$@"
+}
+for batch in d-natural p-natural d-equal p-equal; do
+  e7_pair_batch plan "$batch"
+done
+```
+
+后续在获批的服务环境中运行或续跑指定批次，`APPROVED` 使用该批的授权绑定。
+
+```bash
+e7_pair_batch run "$BATCH" --approved-binding "$APPROVED" --confirmed-free-data
+```
+
+### 封存后离线评分与复算
+
+回到页首的无凭据环境。按 d-natural、p-natural、d-equal、p-equal 传入四个结果包的 `checksum`。`score` 发布逐题报告与汇总，`replay` 从原包复算并比对，不覆盖产物。
+
+```bash
+"$PY" -m deeprag.experiments.e6_pair --e7 score "$DN" "$PN" "$DE" "$PE"
+"$PY" -m deeprag.experiments.e6_pair --e7 replay "$DN" "$PN" "$DE" "$PE"
+```
+
+结果包在 `$ROOT/acceptance/e7-pairs/<批次名>.json`，汇总在同一目录下的 `evaluation/summary.json`。

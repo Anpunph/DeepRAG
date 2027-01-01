@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from dataclasses import asdict
 from pathlib import Path
 from statistics import fmean
 from typing import TYPE_CHECKING
 
-from deeprag.data.contracts import DataError
+from deeprag.data.contracts import DataError, digest
 from deeprag.generation.budget import UNITS
 from deeprag.retrieval.chunks import Chunk
 
@@ -69,6 +70,8 @@ def _reason(row, ev, raw):
     if not m["packed"]:
         return "packing"
     if not raw:
+        if result.get("status") in ("refused", "no_answer"):
+            return result["status"]
         if result["prediction"]["error"]:
             return result["prediction"]["error"]
         if not m["em"]:
@@ -78,27 +81,110 @@ def _reason(row, ev, raw):
     return "complete"
 
 
-def _arm(rows, references, scorer, raw):
-    from deeprag.multihop.profile import ADAPTIVE
+def _paired_result(row, profile, catalog):
+    """Recompute the delivered evidence from sealed traces. No index or inference."""
+    from deeprag.generation.offline import QuestionInput
+    from deeprag.generation.verification import resolve_citations
+    from deeprag.multihop import HopTrace, Scope, Trial
+    from deeprag.multihop.profile import E7
+    from deeprag.multihop.runner import delivery, prediction as parse_prediction
+    from deeprag.query import fingerprint
+
+    raw = row["trial"]
+    trial = Trial(**dict(raw, item=QuestionInput(**raw["item"]), scope=Scope(**raw["scope"])))
+    result = row["result"]
+    if bool(row["error"]) != (result is None):
+        raise DataError("UNPAIRED_RUN")
+    observed = result or row["partial"]
+    traces = [HopTrace(**t) for t in observed["traces"]]
+    depths = tuple(profile.depth(trial.arm, i) for i in range(1, trial.hops + 1))
+    if (tuple(t.depth for t in traces) != depths[:len(traces)]
+            or any(t.scope != trial.scope.identity or t.versions["dense"] != trial.index for t in traces)
+            or len({fingerprint(t.query, t.scope, trial.arm) for t in traces}) != len(traces)
+            or row["logical_pairs"] != sum(len(t.pool) for t in traces)
+            or row["candidates"] != sum(len(t.bm25) + len(t.dense) for t in traces)):
+        raise DataError("INVALID_TRACES")
+    if not result:
+        return
+    prediction = result["prediction"]
+    ranking, packed = delivery(trial, traces)
+    if digest([ranking, asdict(packed)]) != digest([result["ranking"], result["packed"]]):
+        raise DataError("DELIVERY_DRIFT")
+    if prediction is not None:
+        parsed = parse_prediction(trial, packed, result["response"])
+        if prediction != dict(parsed, mode=profile.mode):
+            raise DataError("ANSWER_DRIFT")
+    if trial.arm not in E7:
+        if prediction is None or any(t.decision["source"] == "feedback" for t in traces):
+            raise DataError("MISSING_PREDICTION")
+        return
+    repair = result["feedback"]
+    extra = bool(traces and traces[-1].decision["source"] == "feedback")
+    limit = {"single": 1, "multi": 2}.get(result["route"], 0)
+    if (not 1 <= len(traces) - extra <= limit or result["completed"] != len(traces)
+            or result["planned"] != limit + 1 or extra and (not repair or repair["query"] != traces[-1].query)):
+        raise DataError("INVALID_ROUTE")
+    if repair:
+        before = delivery(trial, traces[:-1])[1] if extra else packed
+        if repair["prior_mapping"] != before.mapping:
+            raise DataError("DELIVERY_DRIFT")
+    if result["status"] == "refused":
+        if prediction is not None or not result["refusal"] or not repair:
+            raise DataError("INVALID_REFUSAL")
+    else:
+        if not prediction or prediction["error"] or result["refusal"] or not result["reviews"]:
+            raise DataError("INVALID_VERIFICATION")
+        empty = prediction["answer"].strip().casefold() == "noanswer"
+        final = result["reviews"][-1]
+        sources = resolve_citations(packed, prediction["citations"], catalog)
+        if (result["status"] != ("no_answer" if empty else "answered")
+                or final["stage"] != ("verification_after" if extra else "verification")
+                or final["status"] != ("no_answer" if empty else "supported")
+                or [asdict(s) for s in sources] != final["sources"]):
+            raise DataError("INVALID_VERIFICATION")
+
+
+def _feedback_details(result, catalog, reference):
+    reviews = {v["stage"]: v["status"] for v in result["reviews"]}
+    trigger = next((k for k, v in reviews.items() if k in ("evidence", "verification")
+                    and v not in ("sufficient", "supported", "no_answer")), None)
+    repair = result.get("feedback")
+    executed = any(t["decision"]["source"] == "feedback" for t in result["traces"])
+    changes = None
+    if executed and repair and result.get("packed"):
+        gold = support_keys(reference, sentence_map(catalog.values()))
+        old = mapped_keys(repair["prior_mapping"], catalog)
+        new = mapped_keys(result["packed"]["mapping"], catalog)
+        changes = dict(added=len(new - old), lost=len(old - new), gold_added=len(gold & (new - old)),
+                       gold_lost=len(gold & (old - new)), before=gold <= old, after=gold <= new)
+    return dict(reviews=reviews, trigger=trigger, queried=bool(repair), executed=executed,
+                changes=changes, refusal=result.get("refusal"))
+
+
+def _arm(rows, references, scorer, raw, *, pair_profile=None):
+    from deeprag.multihop.profile import ADAPTIVE, E7
 
     catalogs, maps, predictions, details = {}, {}, [], []
     for row, ref in zip(rows, references, strict=True):
         key = ref["sample_id"]
         result = row["result"] or {}
+        observed = result or row.get("partial", {})
+        catalogs[key] = {k: Chunk.parse(c) for t in observed.get("traces", [])
+                         for k, c in t["chunks"].items()}
+        if pair_profile:
+            _paired_result(row, pair_profile, catalogs[key])
         if result and (result["trial"] != row["trial"] or
-                       (not raw and result["prediction"]["sample_id"] != key)):
+                       (not raw and result.get("status") != "refused" and result["prediction"]["sample_id"] != key)):
             raise DataError("WRONG_SAMPLE")
         if result and row["trial"]["arm"] in ADAPTIVE:
             limit = {"single": 1, "multi": 2}.get(result.get("route"))
             if (not limit or result["planned"] != limit or not result.get("stop")
                     or not 1 <= len(result["traces"]) == result["completed"] <= limit):
                 raise DataError("INVALID_ROUTE")
-        catalogs[key] = {k: Chunk.parse(c) for t in result.get("traces", [])
-                         for k, c in t["chunks"].items()}
-        if result and not raw:
+        if result and not raw and result.get("status") != "refused":
             maps[key] = result["packed"]["mapping"]
             predictions.append(result["prediction"])
-        details.append(dict(sample_id=key, **evidence(result, catalogs[key], ref),
+        details.append(dict(sample_id=key, **evidence(observed, catalogs[key], ref),
                             failure=row["error"], stop=result.get("stop"),
                             route=result.get("route"), route_reason=result.get("route_reason"),
                             first_progress=next((event["reason"] for event in result.get("progress", [])), None),
@@ -109,6 +195,16 @@ def _arm(rows, references, scorer, raw):
                             fallback=result.get("route_reason") != "SINGLE_TARGET" and any(
                                 d["source"] == "original" for d in result.get("decisions", [])
                                 if result.get("plan"))))
+        if pair_profile:
+            prediction = result.get("prediction") or {}
+            failure = row["error"] or prediction.get("error")
+            status = "technical_failure" if failure else result.get("status", "answered")
+            if not failure and prediction.get("answer", "").strip().casefold() == "noanswer":
+                status = "no_answer"
+            details[-1].update(status=status, failure=failure, tasks=row["tasks"], llm_tokens=row["llm_tokens"],
+                               completed=len(observed["traces"]))
+            if row["trial"]["arm"] in E7:
+                details[-1]["feedback"] = _feedback_details(observed, catalogs[key], ref)
     original = None
     if not raw:
         exported, gold, citations = hotpot.export(references, predictions, maps, catalogs)
@@ -135,7 +231,7 @@ def _arm(rows, references, scorer, raw):
                 planning_skipped=skipped,
                 plan_valid_rate=ratio(sum(x["plan_valid"] is True for x in details),
                                       len(rows) - skipped
-                                      if rows[0]["trial"]["arm"].startswith(("e5", "e6")) else 0),
+                                      if rows[0]["trial"]["arm"].startswith(("e5", "e6", "e7")) else 0),
                 bridge_fill_rate=ratio(sum(x["binding"] == "found" and x["plan_valid"] is True
                                            for x in details),
                                       sum((r["result"] or {}).get("plan_valid") is True
@@ -166,7 +262,7 @@ def _compare(arms, left, right):
 
 def evaluate(bundle: Bundle, references: list[dict], scorer: Path) -> dict:
     from deeprag.multihop.experiment import schedule
-    from deeprag.multihop.profile import ADAPTIVE
+    from deeprag.multihop.profile import ADAPTIVE, E7, Profile
 
     bundle.verify()
     data = bundle.data
@@ -190,7 +286,11 @@ def evaluate(bundle: Bundle, references: list[dict], scorer: Path) -> dict:
         groups[arm][sid] = sample
     if any(len(group) != len(ids) for group in groups.values()):
         raise DataError("INCOMPLETE_COHORT")
-    arms = {name: _arm([group[k] for k in ids], references, scorer, name == "e5_raw")
+    pair = Profile(**data["profile"]) if data["comparison"] in E7 else None
+    if pair and pair.mode != data["mode"]:
+        raise DataError("UNPAIRED_RUN")
+    arms = {name: _arm([group[k] for k in ids], references, scorer, name == "e5_raw",
+                       pair_profile=pair)
             for name, group in groups.items()}
     report = dict(run=data["run"], mode=data["mode"], protocol=first["protocol"],
                   split=first["split"], arms=arms, **_compare(arms, *names[:2]))

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from deeprag.data.contracts import DataError
 from deeprag.query.contracts import Receipt, Source
-from deeprag.query.tasks import OfflineTasks, VerificationRequest, has_text
+from deeprag.query.tasks import VerificationRequest, has_text
 from deeprag.retrieval.chunks import Chunk
 
 from .assessment import grounded_citations, visible_lines
@@ -107,7 +107,7 @@ def _status(claims):
 
 
 async def verify(item: QuestionInput, packed: Packed, prediction: Prediction,
-                 catalog: Mapping[str, Chunk], tasks: OfflineTasks) -> Verification:
+                 catalog: Mapping[str, Chunk], tasks) -> Verification:
     """Check one existing prediction. Technical errors never become semantic gaps."""
     if item.sample_id != prediction.sample_id or item.question != packed.request.question:
         return Verification("error", "unchecked", error="QUESTION_MISMATCH")

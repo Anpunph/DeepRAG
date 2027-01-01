@@ -9,23 +9,23 @@ from dataclasses import asdict, replace
 
 import httpx
 
-from deeprag.config import CONFIGS, SETTINGS
+from deeprag.config import SETTINGS
 from deeprag.data.contracts import DataError, digest
 from deeprag.experiments.ledger import exclusive
 from deeprag.generation.offline import QuestionInput
 from deeprag.generation import qwen
 from deeprag.generation.budget import BLOCKING, usage_of
 from deeprag.query.bridge import bridge_request, resolve
-from deeprag.query.contracts import BindingResult, Plan, Receipt
+from deeprag.query.contracts import BindingResult, Plan
 from deeprag.query.planning import _compile
-from deeprag.query.tasks import PlanRequest, _parse, _profiles, prepare
+from deeprag.query.tasks import PlanRequest
 from deeprag.retrieval.dense import sha
 from deeprag.retrieval.chunks import Chunk
 from deeprag.retrieval.lite import Lite
 
-from .calls import Gateway
+from .calls import Gateway, JournalTasks
 from .ledger import Batch, Budget, Journal
-from .profile import ADAPTIVE, E5_V2, E6_V2, PATHS, Profile, Trial, configuration, profile, scope_for
+from .profile import ADAPTIVE, E5_V2, E6_V2, E7, PATHS, Profile, Trial, configuration, profile, scope_for
 from .retrieval import Resources, ScopedBM25
 from .runner import Bundle, Execution, run_two_hops
 
@@ -50,6 +50,8 @@ def schedule(split: str, protocol: str, comparison: str) -> tuple[str, ...]:
         return ("e4_equal", "e5_equal", "e6_equal")
     if mixed and comparison != "e6_v2_natural":
         raise DataError("INVALID_COMPARISON")
+    if comparison in E7 and split == "Development":
+        return (comparison.replace("e7_", "e6_v2_"), comparison)
     if comparison in (*E5_V2, *E6_V2) and (comparison.endswith("_natural") or split == "Development"):
         return (comparison.replace("_v2_", "_"), comparison)
     if comparison == "equal" and split == "Development":
@@ -88,7 +90,9 @@ def preflight(run_id: str, cases: list[tuple[Trial, Resources]], ids: list[str],
         raise DataError("INCOMPLETE_COHORT")
     scope = cases[0][0].scope
     arms = schedule(scope.split, scope.protocol, comparison)
-    if any(a in (*ADAPTIVE, *E5_V2) and a not in budget.arms for a in arms):
+    if any(a in (*ADAPTIVE, *E5_V2, *E7) and a not in budget.arms for a in arms):
+        raise DataError("INVALID_BUDGET")
+    if comparison == "e7_equal" and budget.arms[arms[0]] != budget.arms[arms[1]]:
         raise DataError("INVALID_BUDGET")
     p = deployment or replace(profile(), version="p306-mock-v1")
     if deployment is not None:
@@ -159,8 +163,10 @@ class _LiveClient(httpx.AsyncClient):
             raise DataError("FROZEN")
         if row.get("receipt", {}).get("reason") in BLOCKING:
             raise DataError("DISPATCH_STOPPED")
+        service = row["service"]
+        self.cooldown[service] = max(self.cooldown[service], row.get("cooldown", 0))
         if row.get("sent", 0) > time.time() - 60:
-            self.recent[row["service"]].append([row["sent"], row["cost"]["tokens"]])
+            self.recent[service].append([row["sent"], row["cost"]["tokens"]])
 
     async def admit(self, row, cap):
         service = row["service"]
@@ -232,7 +238,7 @@ class _ExperimentGateway(Gateway):
             raise
 
     async def chat(self, task, parent, body):
-        if self.client is None or task != "answer":
+        if self.client is None or task not in ("answer", "answer_after"):
             return await super().chat(task, parent, body)
         obj = json.loads(body)
         user = obj["messages"][-1]
@@ -254,22 +260,10 @@ class _ExperimentGateway(Gateway):
         frames[frame] = min(frames.get(frame, 2048), usage_of(result["usage"]).prompt)
         return result
 
-    async def propose(self, task, parent, request):
-        body, identity, _, schema = prepare(request, _profiles(CONFIGS), SETTINGS.llm)
-        data = await self.chat(task, parent, body)
-        used = usage_of(data["usage"])
-        message = qwen._response(data, used)
-        receipt = Receipt(*identity, used)
-        if message.finish_reason == "refusal":
-            raise DataError("SERVICE_REFUSAL")
-        try:
-            return receipt, _parse(message.text, schema), None
-        except DataError as exc:
-            return receipt, None, exc.code
-
     async def plan(self, root):
         question = self.journal.trial.item.question
-        receipt, obj, error = await self.propose("plan", root, PlanRequest(question))
+        result = await JournalTasks(self, "plan", root).exchange(PlanRequest(question))
+        receipt, obj, error = result.receipt, result.content, result.error
         if not error:
             try:
                 return _compile(question, receipt, obj)
@@ -280,10 +274,10 @@ class _ExperimentGateway(Gateway):
     async def bind(self, plan, window, dependency):
         if not window.sources:
             return BindingResult(window.identity, "missing", "EMPTY_WINDOW")
-        receipt, obj, error = await self.propose("bridge", dependency, bridge_request(plan, window))
-        if error:
-            return BindingResult(window.identity, "missing", error, receipt)
-        return resolve(plan, window, receipt, obj)
+        result = await JournalTasks(self, "bridge", dependency).exchange(bridge_request(plan, window))
+        if result.error:
+            return BindingResult(window.identity, "missing", result.error, result.receipt)
+        return resolve(plan, window, result.receipt, result.content)
 
 
 def _key(service: str) -> str:
@@ -293,7 +287,20 @@ def _key(service: str) -> str:
     return token
 
 
-async def _sample(batch, trial, resources, client, mock, natural, sparse):
+def _partial(journal):
+    """Keep completed evidence and work on a failed trial, never a rejected answer."""
+    prefix = journal.key + "/"
+    with journal.tx() as state:
+        saved = {k[len(prefix):]: v["output"] for k, v in state["nodes"].items() if k.startswith(prefix)}
+    traces = [saved[k] for k in ("retrieve_1", "retrieve_2", "retrieve_3") if k in saved]
+    reviews = [saved[k] for k in ("evidence", "verification", "evidence_after", "verification_after")
+               if k in saved]
+    suffix = "_after" if traces and traces[-1]["decision"]["source"] == "feedback" else ""
+    return dict(traces=traces, reviews=reviews, feedback=saved.get("feedback"),
+                ranking=saved.get("merge" + suffix, {}), packed=saved.get("pack" + suffix, {}))
+
+
+async def _sample(batch, trial, resources, client, mock, natural, sparse, *, e7_pair=False):
     journal = Journal(batch, trial)
     root = digest([batch.binding, asdict(trial)])
     gateway = _ExperimentGateway(journal, client, mock)
@@ -307,7 +314,10 @@ async def _sample(batch, trial, resources, client, mock, natural, sparse):
         result = error = plan = None
         try:
             ctx = Execution(gateway, resources, root, sparse)
-            if trial.arm in ADAPTIVE:
+            if trial.arm in E7:
+                from .feedback import run_e7
+                result = await run_e7(ctx)
+            elif trial.arm in ADAPTIVE:
                 from .adaptive import run_adaptive
                 result = await run_adaptive(ctx)
             else:
@@ -330,7 +340,7 @@ async def _sample(batch, trial, resources, client, mock, natural, sparse):
         if result:
             if trial.arm == "e5_raw":
                 result["prediction"] = None
-            else:
+            elif result["prediction"] is not None:
                 result["prediction"]["mode"] = journal.profile.mode
         rows = journal.records()
         if any(r["state"] in ("sent", "unknown", "reserved", "received") for r in rows):
@@ -340,14 +350,33 @@ async def _sample(batch, trial, resources, client, mock, natural, sparse):
             attempts = [r for r in rows if r["service"] == service and r["state"] != "cached"]
             costs[service] = {k: sum(r["cost"][k] for r in attempts)
                               for k in ("requests", "tokens", "nominal", "pairs")}
+        partial = _partial(journal) if e7_pair and error else {}
+        traces = (result or partial).get("traces", [])
         sample = dict(trial=asdict(trial), result=result, error=error, costs=costs,
                       seconds=time.monotonic() - start,
                       hits=sum(r["state"] == "cached" for r in rows),
                       retries=sum(r["state"] == "retry" for r in rows),
-                      candidates=sum(t["work"]["candidates"] for t in (result or {}).get("traces", [])),
-                      logical_pairs=sum(t["work"]["pairs"] for t in (result or {}).get("traces", [])))
+                      candidates=sum(t["work"]["candidates"] for t in traces),
+                      logical_pairs=sum(t["work"]["pairs"] for t in traces))
+        if e7_pair:
+            if error:
+                sample["partial"] = partial
+                # A settled reply can still fail the sample's citation or evidence checks.
+                sample["service_failure"] = any(r["state"] == "failed" for r in rows)
+            # Failed responses can have measured usage too. Do not count a cache donor twice.
+            splits = [r["receipt"]["measured"] for r in rows if r["service"] == "llm"
+                      and r["state"] != "cached" and r["receipt"]["measured"] is not None]
+            sample["llm_tokens"] = dict(input=sum(i for i, _ in splits), output=sum(o for _, o in splits))
+            sample["tasks"] = [r["task"] for r in sorted(rows, key=lambda r: r["started"])
+                               if r["state"] != "cached"]
         journal.node("sample", root, sample)
         return sample
+
+
+def _check_first_pair(samples):
+    # Only E7 pairs distinguish failed dispatches from sample errors, including on resume.
+    if any(r["error"] and r.get("service_failure", True) for r in samples):
+        raise DataError("FIRST_PAIR_FAILED")
 
 
 async def experiment(run_id: str, cases: list[tuple[Trial, Resources]], ids: list[str],
@@ -398,7 +427,7 @@ async def experiment(run_id: str, cases: list[tuple[Trial, Resources]], ids: lis
                             gateway = _ExperimentGateway(journal, None, None)
                             natural = await gateway.plan(root)
                     samples.append(await _sample(batch, trial, resources, client, mock,
-                                                 natural, sparse))
+                                                 natural, sparse, e7_pair=comparison in E7))
         return samples
 
     try:
@@ -422,8 +451,8 @@ async def experiment(run_id: str, cases: list[tuple[Trial, Resources]], ids: lis
                 recent.sort()
         # First pair verifies the service contract before widening concurrency.
         samples = await run_group(*groups[0])
-        if live and any(r["error"] for r in samples):
-            raise DataError("FIRST_PAIR_FAILED")
+        if live:
+            _check_first_pair(samples)
         results = await asyncio.gather(*(run_group(*g) for g in groups[1:]), return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):

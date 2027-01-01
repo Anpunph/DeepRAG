@@ -257,6 +257,11 @@ async def run_adaptive(ctx: Execution) -> dict:
     # Never export questions, graph state or service results to an external tracer.
     with tracing_context(enabled=False):
         state = await _GRAPH.ainvoke(initial, {"recursion_limit": 10}, context=ctx)
+    return graph_result(state)
+
+
+def graph_result(state: State) -> dict:
+    trial = state["trial"]
     plan, binding, window = state.get("plan"), state.get("binding"), state.get("window")
     traces, packed = state["traces"], state.get("packed")
     rounds = len(traces)
@@ -264,8 +269,9 @@ async def run_adaptive(ctx: Execution) -> dict:
                 planned={"direct": 0, "single": 1, "multi": 2}[state["route"]],
                 entered=rounds, completed=rounds, progress=state["progress"], stop=state["stop"],
                 plan=asdict(plan) if plan else None, plan_valid=plan.valid if plan else None,
-                depth=plan.depth if plan else rounds,
-                executed_depth=2 if binding and rounds == 2 and state["decisions"][-1].dependency_complete
+                depth=plan.depth if plan else min(rounds, 1),
+                executed_depth=2 if binding and rounds >= 2 and state["decisions"][1].dependency_complete
+                and traces[1].decision["source"] != "feedback"
                 else min(rounds, 1),
                 window=asdict(window) if window else None, binding=asdict(binding) if binding else None,
                 decisions=[asdict(d) for d in state["decisions"]], traces=[asdict(t) for t in traces],
