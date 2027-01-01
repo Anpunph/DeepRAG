@@ -52,6 +52,51 @@ def test_single_only_sees_final_packed_evidence():
     assert context.mapping[result.checks[0].refs[0]]["sent_id"] == 0
 
 
+def test_quote_preserves_corpus_marks_without_relaxing_other_fields():
+    quote = "in\u00a0Rome\u200e"
+    context = packed(LOOKUP, f"Iris Vale was born {quote}.")
+    row = check("Q", "supported", "Birthplace", ("S1", quote))
+    result = run(context, row)
+    assert result.status == "sufficient" and result.checks[0].quotes == (quote,)
+    edited = check("Q", "supported", "Edited", ("S1", "in Rome"))
+    assert run(context, edited).error == "QUOTE_MISMATCH"
+    assert run(context, dict(row, detail=quote)).error == "INVALID_STRING"
+    for invalid in ("\u200e", "Rome\u202e"):
+        bad = check("Q", "supported", "Invalid", ("S1", invalid))
+        assert run(context, bad).error == "INVALID_STRING"
+
+
+def test_source_mapping_tracks_repeated_hop_headings_and_rejects_duplicate_origins():
+    a = windows("Iris", ("Iris Vale is an author.", ROME))[0]
+    b = windows("Book", ("A novel.",))[0]
+    context = pack(QuestionInput("private-id", LOOKUP), [a, b], leaders=(a.chunk_id, b.chunk_id))
+    row = check("Q", "supported", "Birthplace", ("S3", "Rome"))
+    assert run(context, row).status == "sufficient"
+    context.mapping["S3"] = context.mapping["S1"]
+    with pytest.raises(DataError, match="UNMAPPED_EVIDENCE"):
+        run(context, row)
+
+
+def test_unmapped_sources_never_dispatch():
+    tasks = OfflineTasks(httpx.MockTransport(lambda _: pytest.fail("unexpected dispatch")))
+    context = packed(LOOKUP, ROME)
+    source = context.mapping["S1"]
+    for bad in ({}, dict(source, title="Elsewhere"), dict(source, sent_id=False),
+                dict(source, chunk_id="f" * 64)):
+        with pytest.raises(DataError, match="UNMAPPED_EVIDENCE"):
+            asyncio.run(assess(replace(context, mapping={"S1": bad}), tasks))
+
+
+def test_swapped_sentence_origins_and_stale_text_never_dispatch():
+    tasks = OfflineTasks(httpx.MockTransport(lambda _: pytest.fail("unexpected dispatch")))
+    context = pack(QuestionInput("private-id", LOOKUP), list(windows("Iris", (ROME, PARIS))))
+    swapped = {"S1": context.mapping["S2"], "S2": context.mapping["S1"]}
+    changed = replace(context.request, context=context.request.context.replace("Rome", "Milan"))
+    for bad in (replace(context, mapping=swapped), replace(context, request=changed)):
+        with pytest.raises(DataError, match="UNMAPPED_EVIDENCE"):
+            asyncio.run(assess(bad, tasks))
+
+
 def test_bridge_alternative_chain_and_disconnected_names():
     plan = setup(BRIDGE, case())[1].plan
     assert plan.valid
@@ -127,6 +172,20 @@ def test_conflict_requires_two_distinct_grounded_sides():
     assert result.status == "conflict" and result.gaps[0].quotes == ("Rome", "Paris")
     duplicate = check("Q", "conflict", "Two claims", ("S1", "Rome"), ("S2", "in Rome"))
     assert run(packed(LOOKUP, ROME, ROME), duplicate).error == "MISSING_CONFLICT_SIDES"
+
+
+def test_conflict_preserves_unit_case_but_ignores_formatting():
+    question = "What is the rated power?"
+    low, high = "Rated power is 10 mW.", "Rated power is 10 MW."
+    row = check("Q", "conflict", "Different ratings", ("S1", "10 mW"), ("S2", "10 MW"))
+    assert run(packed(question, low, high), row).status == "conflict"
+    formatted = "10\u00a0mW\u200e"
+    same_line = check("Q", "conflict", "Duplicate", ("S1", low), ("S2", formatted))
+    duplicate = packed(question, low, f"Rated power is {formatted}.")
+    assert run(duplicate, same_line).error == "MISSING_CONFLICT_SIDES"
+    same_quote = check("Q", "conflict", "Duplicate", ("S1", "10 mW"), ("S2", formatted))
+    other = packed(question, low, f"Rating: {formatted}.")
+    assert run(other, same_quote).error == "MISSING_CONFLICT_SIDES"
 
 
 @pytest.mark.parametrize("row,code", [

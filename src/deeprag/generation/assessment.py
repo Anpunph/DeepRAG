@@ -1,12 +1,13 @@
 """E7 pre-answer assessment over the exact packed context. No retrieval or answer generation."""
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from deeprag.config import SETTINGS
-from deeprag.data.contracts import DataError
-from deeprag.query.constraints import normalize
+from deeprag.data.contracts import DataError, digest
 from deeprag.query.contracts import Plan, Receipt
 from deeprag.query.tasks import EvidenceRequest, OfflineTasks
+from deeprag.retrieval.chunks import valid_id
 
 from . import qwen
 from .offline import Packed
@@ -36,6 +37,46 @@ class Assessment:
         return tuple(c for c in self.checks if c.kind != "supported")
 
 
+def _visible_lines(packed: Packed) -> dict[str, str]:
+    """Check local source bindings without loading the corpus or exposing the map."""
+    if ("context_digest" in packed.stats
+            and packed.stats["context_digest"] != digest(packed.request.context)):
+        raise DataError("UNMAPPED_EVIDENCE")
+    lines, chunks, seen = {}, {}, set()
+    heading = None
+    for line in packed.request.context.split("\n"):
+        marker = re.fullmatch(r"\[(S[0-9]+)\] (.*)", line)
+        if not marker:
+            heading = line
+            continue
+        ref, text = marker.groups()
+        source = packed.mapping.get(ref)
+        if not isinstance(source, dict):
+            raise DataError("UNMAPPED_EVIDENCE")
+        chunk, doc = source.get("chunk_id"), source.get("document_id")
+        title, index = source.get("title"), source.get("sent_id")
+        if (not valid_id(chunk) or not valid_id(doc) or type(index) is not int or index < 0
+                or type(title) is not str or not title.strip() or heading != f"[{title}]"
+                or (doc, index) in seen):
+            raise DataError("UNMAPPED_EVIDENCE")
+        # A hop leader may recur, but pack visits each chunk's sentences in source order.
+        if chunk in chunks:
+            owner, name, last = chunks[chunk]
+            if (owner, name) != (doc, title) or index <= last:
+                raise DataError("UNMAPPED_EVIDENCE")
+        chunks[chunk] = doc, title, index
+        seen.add((doc, index))
+        lines[ref] = text
+    if "packed" in packed.stats and list(chunks) != packed.stats["packed"]:
+        raise DataError("UNMAPPED_EVIDENCE")
+    return lines
+
+
+def _claim_key(text: str) -> str:
+    # Ignore formatting, but preserve case-sensitive units such as mW and MW.
+    return " ".join(unicodedata.normalize("NFC", text.replace("\u200e", "")).split())
+
+
 def _finding(row, target, question, lines):
     if row["target"] != target:
         raise DataError("CHECK_TARGET_MISMATCH")
@@ -51,8 +92,8 @@ def _finding(row, target, question, lines):
         raise DataError("MISSING_SUPPORT")
     if kind == "conflict":
         # Two copies of one sentence cannot establish opposing claims.
-        if (len({normalize(lines[r]) for r in refs}) < 2
-                or len({normalize(q) for q in quotes}) < 2):
+        if (len({_claim_key(lines[r]) for r in refs}) < 2
+                or len({_claim_key(q) for q in quotes}) < 2):
             raise DataError("MISSING_CONFLICT_SIDES")
     return Finding(target, question, kind, row["detail"], refs, quotes)
 
@@ -71,7 +112,7 @@ async def assess(packed: Packed, tasks: OfflineTasks, plan: Plan | None = None) 
         steps = tuple(s.raw for s in plan.steps)
     questions = (request.question, *steps)
     targets = ("Q", "1", "2")[:len(questions)]
-    if set(request.allowed) != packed.mapping.keys():
+    if not isinstance(packed.mapping, dict) or set(request.allowed) != packed.mapping.keys():
         raise DataError("VISIBLE_ID_MISMATCH")
     if not request.context and not request.allowed:
         checks = tuple(Finding(t, q, "empty", "No visible evidence.", (), ())
@@ -80,7 +121,7 @@ async def assess(packed: Packed, tasks: OfflineTasks, plan: Plan | None = None) 
 
     # Reuse the answer projection's marker and context checks, without sending an answer request.
     qwen.build_request(request, SETTINGS)
-    lines = dict(re.findall(r"^\[(S[0-9]+)\] (.*)$", request.context, re.M))
+    lines = _visible_lines(packed)
     result = await tasks.exchange(EvidenceRequest(request.question, steps, request.context))
     if result.error:
         return Assessment("error", (), result.receipt, result.error)
