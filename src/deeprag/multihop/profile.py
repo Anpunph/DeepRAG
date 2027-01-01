@@ -18,7 +18,7 @@ ARMS = ("e4_natural", "e5_natural", "e4_equal", "e5_equal")
 E5_V2 = ("e5_v2_natural", "e5_v2_equal")
 E6_V2 = ("e6_v2_natural", "e6_v2_equal")
 ADAPTIVE = ("e6_natural", "e6_equal", *E6_V2)
-E7 = {"e7_natural": 50, "e7_equal": 50 // 3}
+E7 = {"e7_natural": (50, 50, 50), "e7_equal": (17, 17, 16)}
 FEEDBACK_TASKS = ("evidence", "verification", "feedback", "evidence_after",
                   "answer_after", "verification_after")
 SERVICES = {"plan": "llm", "bridge": "llm", "answer": "llm",
@@ -55,20 +55,21 @@ class Profile:
 
     def accepts(self, arm: str) -> bool:
         if arm in E7:
-            return self.version == "p303-mock-v1" and self.mode == "mock"
+            return ((self.mode == "mock" and self.version in ("p303-mock-v1", "p306-mock-v1"))
+                    or (self.mode == "online" and self.version == "p306-live-v1"))
         return arm in ARMS or (self.version.startswith("p306-")
                                and arm in (*ADAPTIVE, *E5_V2, "e5_raw"))
 
-    def depth(self, arm: str) -> int:
+    def depth(self, arm: str, hop: int = 1) -> int:
         if not self.accepts(arm):
             raise DataError("INVALID_ARM")
         if arm in E7:
-            return E7[arm]
+            return E7[arm][hop - 1]
         # All two-hop variants reserve the same depth, even on early exit.
         return getattr(self, arm.replace("e6_", "e5_").replace("e5_v2_", "e5_"))
 
-    def strategy(self, arm: str) -> HybridPlan:
-        depth = self.depth(arm)
+    def strategy(self, arm: str, hop: int = 1) -> HybridPlan:
+        depth = self.depth(arm, hop)
         return replace(hybrid_plan(), mode=self.mode, bm25_depth=depth, dense_depth=depth,
                        pool_size=depth, rrf_k=self.rrf_k, batch_size=depth,
                        max_retries=self.max_retries, timeout_seconds=self.timeout_seconds)

@@ -1,4 +1,4 @@
-"""E7 offline evidence feedback. No live gateway or experiment publication."""
+"""E7 evidence feedback shared by the offline example and paired experiments."""
 from contextlib import closing
 from dataclasses import asdict
 
@@ -12,10 +12,10 @@ from deeprag.generation.assessment import Assessment, assess
 from deeprag.generation.offline import Packed, Prediction
 from deeprag.generation.verification import Verification, verify
 from deeprag.query import QueryDecision, fingerprint
-from deeprag.query.tasks import FeedbackRequest, OfflineTasks, PlanRequest
+from deeprag.query.tasks import FeedbackRequest, PlanRequest
 
 from . import adaptive, ledger
-from .calls import Gateway
+from .calls import Gateway, JournalTasks
 from .ledger import Batch, Journal
 from .profile import E7, Trial
 from .retrieval import Resources, ScopedBM25
@@ -62,7 +62,7 @@ async def _pack(state: State, runtime: Runtime[Execution]) -> dict:
             return dict(updates, **_refuse(state, "NO_NEW_EVIDENCE"))
     task = "evidence_after" if after else "evidence"
     parent = digest([parent, asdict(packed)])
-    result = await assess(packed, OfflineTasks(ctx.gateway.mock(task, parent)), state.get("plan"))
+    result = await assess(packed, JournalTasks(ctx.gateway, task, parent), state.get("plan"))
     updates.update(_review(state, ctx, task, parent, result))
     if after and state["check"].status == "conflict" and result.status == "sufficient":
         disputed = {previous[ref] for gap in state["check"].gaps if gap.kind == "conflict"
@@ -84,7 +84,7 @@ async def _answer(state: State, runtime: Runtime[Execution]) -> dict:
     parent = digest([state["parent"], output["prediction"]])
     task = "verification_after" if after else "verification"
     result = await verify(state["trial"].item, packed, prediction, ctx.resources.index.catalog,
-                          OfflineTasks(ctx.gateway.mock(task, parent)))
+                          JournalTasks(ctx.gateway, task, parent))
     return dict(output=output, **_review(state, ctx, task, parent, result))
 
 
@@ -109,7 +109,7 @@ async def _feedback(state: State, runtime: Runtime[Execution]) -> dict:
     if state.get("feedback") or len(state["traces"]) >= trial.hops:
         return _refuse(state, "FEEDBACK_EXHAUSTED")
     request = _request(state)
-    tasks = OfflineTasks(ctx.gateway.mock("feedback", state["parent"]))
+    tasks = JournalTasks(ctx.gateway, "feedback", state["parent"])
     result = await tasks.exchange(request)
     if ctx.gateway.failure or result.error:
         raise DataError(ctx.gateway.failure or result.error)
@@ -144,6 +144,32 @@ def _graph():
 _GRAPH = _graph()
 
 
+async def run_e7(ctx: Execution) -> dict:
+    journal = ctx.gateway.journal
+    trial = journal.trial
+    if trial.arm not in E7:
+        raise DataError("INVALID_ARM")
+    if journal.remaining() <= 0:
+        raise DataError("DEADLINE")
+    initial = State(trial=trial, traces=[], decisions=[], progress=[], reviews=[])
+    with tracing_context(enabled=False):
+        state = await _GRAPH.ainvoke(initial, context=ctx)
+    result = adaptive.graph_result(state)
+    status = "answered"
+    if state.get("refusal"):
+        status = "refused"
+    elif state["reviews"] and state["check"].status == "no_answer":
+        status = "no_answer"
+    outcome = dict(status=status, refusal=state.get("refusal"), prediction=result["prediction"])
+    if journal.batch.experiment is None:
+        journal.node("outcome", ctx.root, outcome)
+    result.update(outcome, initial_stop=state["stop"], feedback=state.get("feedback"),
+                  reviews=state["reviews"])
+    if result["route"] != "direct":
+        result["planned"] += 1  # One shared opportunity, even after a single lookup.
+    return result
+
+
 async def run_feedback(batch: Batch, trial: Trial, resources: Resources,
                        transport: httpx.MockTransport) -> dict:
     """Run one synthetic E7 case. Technical failures propagate as DataError, never refusal."""
@@ -152,37 +178,22 @@ async def run_feedback(batch: Batch, trial: Trial, resources: Resources,
     journal = Journal(batch, trial)
     gateway = Gateway(journal, transport, lambda _: None)
     root = digest([batch.binding, asdict(trial)])
-    with ledger.exclusive(journal.lock), tracing_context(enabled=False):
+    with ledger.exclusive(journal.lock):
         journal.recover()
         failed = journal.node("failure", root)
         if failed is not None:
             raise DataError(failed["reason"])
         resources.check(trial, gateway)
-        if journal.remaining() <= 0:
-            raise DataError("DEADLINE")
-        initial = State(trial=trial, traces=[], decisions=[], progress=[], reviews=[])
         try:
             with closing(ScopedBM25(resources.index)) as sparse:
-                ctx = Execution(gateway, resources, root, sparse)
-                state = await _GRAPH.ainvoke(initial, context=ctx)
+                result = await run_e7(Execution(gateway, resources, root, sparse))
         except DataError as exc:
             if exc.code not in ("CACHE_BUSY", "FROZEN", "UNKNOWN_USAGE"):
                 journal.node("failure", root, {"reason": exc.code})
             raise
-        traces = [asdict(t) for t in state["traces"]]
+        traces = result["traces"]
         work = usage(journal.records(), traces)
-        limit = trial.hops * journal.profile.depth(trial.arm)
+        limit = sum(E7[trial.arm])
         if len(traces) > trial.hops or work["candidates"] > 2 * limit or work["logical_pairs"] > limit:
             raise DataError("LOGICAL_BUDGET")
-        status = "answered"
-        if state.get("refusal"):
-            status = "refused"
-        elif state["reviews"] and state["check"].status == "no_answer":
-            status = "no_answer"
-        outcome = dict(status=status, refusal=state.get("refusal"), prediction=state["output"]["prediction"])
-        journal.node("outcome", root, outcome)
-        return dict(**outcome,
-                    route=state["route"], route_reason=state["route_reason"], initial_stop=state["stop"],
-                    progress=state["progress"], feedback=state.get("feedback"), reviews=state["reviews"],
-                    traces=traces, ranking=state.get("ranking"), work=work,
-                    packed=asdict(state["packed"]) if state.get("packed") else None)
+        return dict(result, work=work)

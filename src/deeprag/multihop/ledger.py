@@ -4,7 +4,7 @@ import re
 import sqlite3
 import time
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Iterator
 
@@ -42,7 +42,7 @@ def quota(arm: str, service: str) -> Cap:
         # Account for one safe retry per operation, including the third retrieval.
         chat = Usage(7 * 4096 + 2 * SETTINGS.llm.max_input_tokens, 0, 9 * 522, None)
         llm = Cap(9, chat.total, 0, charge(SETTINGS.llm, chat))
-        pairs = 3 * E7[arm]
+        pairs = sum(E7[arm])
         return {"llm": llm, "embedding": Cap(3, 3 * 149, 0, 0),
                 "reranker": Cap(3, 512 * pairs, pairs, 0),
                 "all": Cap(15, llm.tokens + 3 * 149 + 512 * pairs, pairs, llm.nominal)}[service].times(2)
@@ -65,10 +65,11 @@ class Budget:
     def synthetic(cls, count: int, seconds: int = 300, *, feedback: bool = False) -> "Budget":
         largest = "e7_natural" if feedback else "e5_natural"
         arms = (*ARMS, *ADAPTIVE, *E5_V2, *(E7 if feedback else ()))
+        caps = {a: quota(a, "all").times(count) for a in arms}
+        if feedback:
+            caps["e6_v2_equal"] = caps["e7_equal"]
         return cls(quota(largest, "all").times(count),
-                   {s: quota(largest, s).times(count) for s in PATHS},
-                   {a: quota(a, "all").times(count) for a in arms},
-                   seconds)
+                   {s: quota(largest, s).times(count) for s in PATHS}, caps, seconds)
 
     def validate(self) -> None:
         if (type(self.seconds) is not int or self.seconds <= 0
@@ -79,7 +80,7 @@ class Budget:
             raise DataError("INVALID_BUDGET")
 
 
-def _check_limits(budget: Budget, calls: list[dict], new: dict) -> None:
+def _check_limits(budget: Budget, calls: list[dict], new: dict, quota_arm: str) -> None:
     rows = [*calls, new]
     arm, service, key = new["arm"], new["service"], new["trial"]
     local = [r for r in rows if r["trial"] == key]
@@ -89,8 +90,8 @@ def _check_limits(budget: Budget, calls: list[dict], new: dict) -> None:
         (budget.total, rows),
         (budget.services[service], [r for r in rows if r["service"] == service]),
         (budget.arms[arm_group], [r for r in rows if r["arm"] in shared]),
-        (quota(arm, "all"), local),
-        (quota(arm, service), [r for r in local if r["service"] == service]),
+        (quota(quota_arm, "all"), local),
+        (quota(quota_arm, service), [r for r in local if r["service"] == service]),
     ]
     for cap, group in groups:
         for name, limit in asdict(cap).items():
@@ -289,6 +290,10 @@ class Journal:
         self.batch, self.trial = batch, trial
         self.key = trial.key
         self.profile = batch.experiment or profile()
+        # The paired baseline shares the E7 ceiling but keeps its own two-step gates.
+        self.quota_arm = trial.arm
+        if trial.arm == "e6_v2_equal" and replace(trial, arm="e7_equal").key in dict(batch.members):
+            self.quota_arm = "e7_equal"
         self.lock = batch.root / digest(self.key)
         self.deadline = batch.deadline
 
@@ -371,7 +376,7 @@ class Journal:
         if task in ("embed", "rerank"):
             if step not in [f"retrieve_{i}" for i in range(1, self.trial.hops + 1)]:
                 raise DataError("UNAPPROVED_STEP")
-            depth = self.profile.depth(self.trial.arm)
+            depth = self.profile.depth(self.trial.arm, int(step[-1]))
             if ((task == "embed" and (limit.pairs or limit.tokens > 149))
                     or task == "rerank" and not 1 <= limit.pairs <= depth):
                 raise DataError("STEP_BUDGET")
@@ -415,7 +420,7 @@ class Journal:
                         return other
                     if other["state"] in ("reserved", "sent", "received"):
                         raise DataError("CACHE_BUSY")
-            _check_limits(self.batch.budget, rows, candidate)
+            _check_limits(self.batch.budget, rows, candidate, self.quota_arm)
             calls.setdefault(op, []).append(candidate)
             _pin_attempts(state, op)
             return candidate

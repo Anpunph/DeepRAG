@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from deeprag.config import SETTINGS
 from deeprag.data.contracts import DataError, digest
 from deeprag.query.contracts import Plan, Receipt
-from deeprag.query.tasks import EvidenceRequest, OfflineTasks
+from deeprag.query.tasks import EvidenceRequest
 from deeprag.retrieval.chunks import valid_id
 
 from . import qwen
@@ -114,7 +114,7 @@ def _finding(row, target, question, lines):
     return Finding(target, question, row["finding"], row["detail"], refs, quotes)
 
 
-async def assess(packed: Packed, tasks: OfflineTasks, plan: Plan | None = None) -> Assessment:
+async def assess(packed: Packed, tasks, plan: Plan | None = None) -> Assessment:
     """Check the original question plus usable plan steps, never a retrieval/bridge window."""
     request = packed.request
     if plan and plan.question != request.question:

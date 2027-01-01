@@ -4,6 +4,10 @@ DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文
 
 **Phase 1A 支持离线检索、确定性 Mock 和官方脚本复算。** A01–A09 已合并。Phase 1B 已合并，使用 Qwen3.8-Flash 完成 B03 单题及 B04–B05 双协议真实问答、官方评分和断网复算。Phase 1B 真实批次限冻结 Smoke 20 题，每题按两个协议各生成一次，默认仍离线。HotpotQA 固定分片保留全部 7,405 条记录，唯一越界 ERROR 仅在准入时隔离。逐题与共享池检索已覆盖 Smoke 20 和 Development 100，Phase 1A Mock 链路仅验证 Smoke。Final 500 保持封存，Reserve 6,784 未参与。实测结果见[历史结果](docs/RESULTS.md)。
 
+## Phase 5 证据反馈
+
+[E7](docs/DESIGN.md#p5-05-e7-实验接入) 沿用 E6-v2 路由和装箱，生成前判断与生成后验答共用一次补检，仍缺证或冲突时主动拒答。批量入口支持 Development 两协议下的 E6-v2/E7 自然与等预算配对、封存和复算。见[运行命令](docs/E6_PAIR.md#4-e7-四批配对)与[预算估算](docs/EVALUATION_PLAN.md#p5-05-用量估算)。当前仅做离线验证。
+
 ## Phase 4 自适应检索
 
 [E6](src/deeprag/multihop/adaptive.py) 复用原有规划器，通过 LangGraph 条件边决定是否继续第二跳。HotpotQA 检索 1–2 轮。独立 Mixed 仅在明确的大写转换请求上走本地 Direct。见[合成轨迹与限制](docs/RESULTS.md#phase-4-e6-离线验收)及[真实实验计划](docs/EVALUATION_PLAN.md#phase-4-三臂配对)。
@@ -281,7 +285,7 @@ SUMS
 | v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | [PR #7](https://github.com/Anpunph/DeepRAG/pull/7) 已合并，[双协议 Smoke 验收通过](docs/RESULTS.md#phase-1b-真实问答) |
 | v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | [第三批诊断与对照](docs/RESULTS.md#证据流与排名)必选项已验收并合并 |
 | v0.3 · Phase 3–4 | 改写、分解、固定两跳与 [LangGraph StateGraph 自适应检索](docs/DESIGN.md#自适应检索与反馈) | Phase 3 已验收，[E6](#phase-4-自适应检索) 已通过离线验收，三臂对照已完成，E6-v2 已完成 [Development 真实配对](docs/RESULTS.md#e6-v2-development-真实配对)和 [Mixed 路由评测](docs/RESULTS.md#mixed-v1-正式路由评测) |
-| v0.4 · Phase 5 | 证据充分性、补检、引用验证和拒答 | 规划 |
+| v0.4 · Phase 5 | 证据充分性、补检、引用验证和拒答 | 已接入批量实验，待真实验证 |
 | v1.0 · Phase 6–7 | [FastAPI、Function Calling、MCP、asyncio 与 Docker 演示](docs/DESIGN.md#6-服务与故障边界)，核心实验交付 | 规划 |
 
 仅完成 1A 时可展示检索和基础评测工程，不宣称已完成真实 Baseline RAG。

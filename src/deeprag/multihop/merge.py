@@ -5,6 +5,7 @@ from itertools import zip_longest
 from deeprag.data.contracts import DataError, digest
 from deeprag.retrieval.chunks import Chunk
 
+from .profile import E7
 from .retrieval import HopTrace
 
 
@@ -24,7 +25,13 @@ def _parents(traces: list[HopTrace]) -> tuple[dict, dict]:
     if (len(traces) > 3 or any(t.hop != i for i, t in enumerate(traces, 1))
             or any(t.decision.get("source") == "feedback" for t in traces[:-1])):
         raise DataError("HOP_ORDER")
-    if len({(t.scope, digest(t.versions), t.depth) for t in traces}) > 1:
+    # Only the last slice of the equal E7 budget has a different depth.
+    depths = tuple(t.depth for t in traces)
+    if len(set(depths)) > 1 and depths != E7["e7_equal"]:
+        raise DataError("MIXED_HOPS")
+    if any(t.versions.get("depth", t.depth) != t.depth for t in traces):
+        raise DataError("MIXED_HOPS")
+    if len({(t.scope, digest(dict(t.versions, depth=None))) for t in traces}) > 1:
         raise DataError("MIXED_HOPS")
     catalog, sentences, origins = {}, {}, {}
     for trace in traces:

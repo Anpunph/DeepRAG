@@ -125,7 +125,7 @@ def test_pre_answer_repair_spends_the_only_chance_and_invalidates_unsupported_an
 def test_equal_depth_for_original_fallback_and_third_round():
     result = execute(Script(bridge=False), arm="e7_equal")
     assert result["status"] == "answered"
-    assert [t["depth"] for t in result["traces"]] == [16, 16, 16]
+    assert [t["depth"] for t in result["traces"]] == [17, 17, 16]
     first, fallback, repair = result["traces"]
     assert fallback["decision"]["source"] == "original" and repair["decision"]["source"] == "feedback"
     assert first["query"] != fallback["query"] == result["packed"]["request"]["question"]

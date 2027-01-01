@@ -1,4 +1,4 @@
-"""Aggregate a verified E6-v2 HotpotQA evaluation without exporting sample data."""
+"""Aggregate verified Development pairs without exporting sample data."""
 from collections import Counter
 
 from deeprag.data.contracts import DataError
@@ -14,14 +14,16 @@ def _rate(count, n):
 def _arm(arm):
     rows = arm["rows"]
     valid = [r for r in rows if not r["failure"]]
-    rounds = Counter(r["completed"] for r in valid)
+    # Paired E7 runs retain completed retrievals even when a later operation failed.
+    measured = rows if "status" in rows[0] else valid
+    rounds = Counter(r["completed"] for r in measured)
     summary = {k: v for k, v in arm.items() if k not in ("rows", "official")}
     summary.update(official=arm["official"]["metrics"],
                    routes=dict(Counter(r["route"] for r in valid)),
                    stops=dict(Counter(r["stop"] for r in valid)),
                    failures=dict(Counter(r["failure"] for r in rows if r["failure"])),
-                   rounds=dict(one=rounds[1], two=rounds[2], unknown=len(rows) - len(valid),
-                               total=rounds[1] + 2 * rounds[2]),
+                   rounds=dict(one=rounds[1], two=rounds[2], unknown=len(rows) - len(measured),
+                               total=sum(r["completed"] for r in measured)),
                    bridge_fallbacks=sum(r["first_progress"] == "BRIDGE_FALLBACK" for r in valid))
     for field, reasons in (
         ("title_stop", {"TARGET_TITLE_VISIBLE", "BOTH_SUBJECTS_VISIBLE"}),
@@ -32,13 +34,32 @@ def _arm(arm):
                                         len(stopped))
     skipped = [r for r in valid if r["route_reason"] == "SINGLE_LOOKUP"]
     summary["skip_miss"] = _rate(sum(not r["metrics"]["packed"] for r in skipped), len(skipped))
+    if "status" in rows[0]:
+        summary["statuses"] = dict(Counter(r["status"] for r in rows))
+        summary["rounds"].update(zero=rounds[0], three=rounds[3],
+                                 completed_on_failure=sum(r["completed"] for r in rows if r["failure"]))
+        summary["tasks"] = dict(Counter(task for r in rows for task in r["tasks"]))
+        summary["llm_tokens"] = {k: sum(r["llm_tokens"][k] for r in rows) for k in ("input", "output")}
+    if "feedback" in rows[0]:
+        records = [r["feedback"] for r in rows]
+        changes = [x["changes"] for x in records if x["changes"] is not None]
+        summary["feedback"] = dict(
+            reviews=dict(Counter(f"{k}/{v}" for x in records for k, v in x["reviews"].items())),
+            triggers=dict(Counter(x["trigger"] for x in records if x["trigger"])),
+            queried=sum(x["queried"] for x in records), executed=sum(x["executed"] for x in records),
+            refusals=dict(Counter(x["refusal"]["reason"] for x in records if x["refusal"])),
+            stops=dict(Counter(x["refusal"]["stop"] for x in records if x["refusal"])),
+            comparable=len(changes), gains=sum(not x["before"] and x["after"] for x in changes),
+            losses=sum(x["before"] and not x["after"] for x in changes),
+            sentences={k: sum(x[k] for x in changes) for k in ("added", "lost", "gold_added", "gold_lost")})
     return summary
 
 
 def summarize(report: dict) -> dict:
     """The original paired bootstrap, costs and metrics keep their full denominators."""
     arms = report["arms"]
-    if set(arms) not in ({"e6_natural", "e6_v2_natural"}, {"e6_equal", "e6_v2_equal"}):
+    if set(arms) not in ({"e6_natural", "e6_v2_natural"}, {"e6_equal", "e6_v2_equal"},
+                         {"e6_v2_natural", "e7_natural"}, {"e6_v2_equal", "e7_equal"}):
         raise DataError("INVALID_COMPARISON")
     base, revised = sorted(arms)
     before, after = arms[base]["rows"], arms[revised]["rows"]
@@ -55,6 +76,9 @@ def summarize(report: dict) -> dict:
             opportunities += 1
             suspected += not b
     summary = {k: v for k, v in report.items() if k != "arms"}
+    if revised.startswith("e7_"):
+        summary["status_changes"] = dict(Counter(f"{a['status']}/{b['status']}"
+                                                 for a, b in zip(before, after, strict=True)))
     summary.update(arms={name: _arm(value) for name, value in arms.items()},
                    packing_gains=_rate(gains, sum(not r["metrics"]["packed"] for r in before)),
                    packing_losses=_rate(losses, sum(bool(r["metrics"]["packed"]) for r in before)),

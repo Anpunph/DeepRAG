@@ -1,4 +1,4 @@
-"""Development E6/E6-v2 batches and the Lite batch runner shared with Mixed."""
+"""Development E6/E6-v2 or E6-v2/E7 pairs and the Lite runner shared with Mixed."""
 import argparse
 import asyncio
 import json
@@ -7,7 +7,7 @@ from dataclasses import asdict, astuple, replace
 from pathlib import Path
 
 from deeprag.config import B03_ROOT, SETTINGS
-from deeprag.data.contracts import DataError, outside_repo
+from deeprag.data.contracts import DataError, digest, outside_repo
 from deeprag.evaluation.e6_pair import summarize, usage
 from deeprag.generation.budget import UNITS
 from deeprag.retrieval.chunks import valid_id
@@ -16,6 +16,9 @@ BATCHES = {f"{prefix}-{mode}": (protocol, f"e6_v2_{mode}")
            for mode in ("natural", "equal")
            for prefix, protocol in (("d", "Distractor"), ("p", "Pooled"))}
 WORK = B03_ROOT / "acceptance/e6-v2-pairs"
+E7_BATCHES = {batch: (protocol, comparison.replace("e6_v2_", "e7_"))
+              for batch, (protocol, comparison) in BATCHES.items()}
+E7_WORK = B03_ROOT / "acceptance/e7-pairs"
 
 
 def batch_budget(comparison, count, seconds, *, split="Development", protocol="Distractor"):
@@ -26,12 +29,15 @@ def batch_budget(comparison, count, seconds, *, split="Development", protocol="D
 
     arms = schedule(split, protocol, comparison)
 
+    def arm_cap(arm, service):
+        return quota("e7_equal" if comparison == "e7_equal" else arm, service)
+
     def total(service):
-        rows = [astuple(quota(arm, service)) for arm in arms]
+        rows = [astuple(arm_cap(arm, service)) for arm in arms]
         return Cap(*(sum(column) * count for column in zip(*rows, strict=True)))
 
     caps = dict.fromkeys(ARMS, Cap(0, 0, 0, 0))
-    caps.update({arm: quota(arm, "all").times(count) for arm in arms})
+    caps.update({arm: arm_cap(arm, "all").times(count) for arm in arms})
     return Budget(total("all"), {s: total(s) for s in PATHS}, caps, seconds)
 
 
@@ -143,42 +149,53 @@ def _development_refs(root: Path, manifest_digest: str):
                         _read(root, docs, manifest["files"][docs]))
 
 
-def _score(checksums):
+def _score(checksums, *, e7=False, replay=False):
     from deeprag.data.build import frozen_path
-    from deeprag.evaluation.multihop import evaluate
-    from deeprag.experiments.ledger import publish
     from deeprag.experiments.online_smoke import FROZEN
     from deeprag.multihop import Bundle
 
-    outside_repo(WORK)
-    target = WORK / "evaluation"
-    if target.exists() or target.is_symlink():
+    work, batches = (E7_WORK, E7_BATCHES) if e7 else (WORK, BATCHES)
+    outside_repo(work)
+    target = work / "evaluation"
+    if target.is_symlink() or (not replay and target.exists()):
         raise DataError("PUBLICATION_CONFLICT")
     bundles = {}
-    for batch, checksum in zip(BATCHES, checksums, strict=True):
-        bundle = Bundle.load(WORK / (batch + ".json"), checksum)
+    for batch, checksum in zip(batches, checksums, strict=True):
+        bundle = Bundle.load(work / (batch + ".json"), checksum)
         data = bundle.data
-        if data["mode"] != "online" or data["comparison"] != BATCHES[batch][1]:
+        if data["mode"] != "online" or data["comparison"] != batches[batch][1]:
             raise DataError("INVALID_COMPARISON")
-        for row in data["samples"]:
-            result = row["result"]
-            if (bool(row["error"]) != (result is None)
-                    or result is not None and result["prediction"]["mode"] != "online"):
-                raise DataError("UNPAIRED_RUN")
+        if not e7:
+            for row in data["samples"]:
+                result = row["result"]
+                if (bool(row["error"]) != (result is None)
+                        or result is not None and result["prediction"]["mode"] != "online"):
+                    raise DataError("UNPAIRED_RUN")
         bundles[batch] = bundle
 
     root = frozen_path(B03_ROOT, SETTINGS.experiment.seed)
     refs = _development_refs(root, FROZEN)
+    return _reports(bundles, batches, refs, B03_ROOT / "upstream/hotpot", target, replay=replay)
+
+
+def _reports(bundles, batches, refs, scorer, target, *, replay=False):
+    from deeprag.evaluation.multihop import evaluate
+    from deeprag.experiments.ledger import publish, read_json
+
     summary, results = {}, {}
     for batch, bundle in bundles.items():
-        report = evaluate(bundle, refs, B03_ROOT / "upstream/hotpot")
-        if report["split"] != "Development" or report["protocol"] != BATCHES[batch][0]:
+        report = evaluate(bundle, refs, scorer)
+        if report["split"] != "Development" or report["protocol"] != batches[batch][0]:
             raise DataError("WRONG_SCOPE")
         results[batch + ".json"] = report
         summary[batch] = dict(summarize(report), checksum=bundle.checksum)
     totals = usage(summary)
     results["summary.json"] = dict(batches=summary, usage=totals)
-    publish(target, results)
+    if replay:
+        if any(digest(read_json(target / key)) != digest(value) for key, value in results.items()):
+            raise DataError("EVALUATION_DRIFT")
+    else:
+        publish(target, results)
     comparisons = {batch: dict(n=s["paired"]["n"], joint_f1=s["paired"]["metrics"]["joint_f1"],
                                nominal_delta_cny=s["nominal_delta_cny"]) for batch, s in summary.items()}
     return dict(batches=comparisons, usage=totals)
@@ -204,21 +221,24 @@ def add_batch_commands(commands, batches, *, lite=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--e7", action="store_true", help="Pair E6-v2 with E7")
     commands = parser.add_subparsers(dest="action", required=True)
     add_batch_commands(commands, BATCHES)
-    score = commands.add_parser("score")
-    score.add_argument("checksums", nargs=4, metavar="CHECKSUM", help=", ".join(BATCHES))
+    for action in ("score", "replay"):
+        cmd = commands.add_parser(action)
+        cmd.add_argument("checksums", nargs=4, metavar="CHECKSUM", help=", ".join(BATCHES))
     args = parser.parse_args()
     os.umask(0o077)
     for key in tuple(os.environ):
         if key.startswith("LLM_"):
             del os.environ[key]
-    if args.action == "score":
-        result = _score(args.checksums)
+    if args.action in ("score", "replay"):
+        result = _score(args.checksums, e7=args.e7, replay=args.action == "replay")
     else:
-        protocol, comparison = BATCHES[args.batch]
+        protocol, comparison = (E7_BATCHES if args.e7 else BATCHES)[args.batch]
         result = prepare_or_run(args, split="Development", protocol=protocol, comparison=comparison,
-                                run=_run_id(args.batch), work=WORK)
+                                run="e7-dev100-" + args.batch if args.e7 else _run_id(args.batch),
+                                work=E7_WORK if args.e7 else WORK)
     print(json.dumps(result))
 
 

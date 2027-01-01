@@ -2,25 +2,27 @@
 import asyncio
 import json
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import Callable
 
 import httpx
 
-from deeprag.config import SETTINGS
+from deeprag.config import CONFIGS, SETTINGS
 from deeprag.data.contracts import DataError, canonical, digest
 from deeprag.experiments.rerank_calls import usage as rerank_usage
 from deeprag.generation import qwen
 from deeprag.generation.budget import Usage, charge, usage_of
 from deeprag.generation.offline import _object, _reject_constant
+from deeprag.query.contracts import Receipt
 from deeprag.query.tasks import (
+    Result, TaskRequest, _parse, _profiles, prepare,
     _BRIDGE_SCHEMA, _DECOMPOSITION, _FEEDBACK_SCHEMA, _FINDING, _VERIFICATION, _list, _record, _validate,
 )
 from deeprag.retrieval import embedding, rerank
 from deeprag.retrieval.dense import sha
 
 from .ledger import Cap, Journal
-from .profile import PATHS, SERVICES
+from .profile import FEEDBACK_TASKS, PATHS, SERVICES
 
 _STRUCTURED = {"plan": _DECOMPOSITION, "bridge": _BRIDGE_SCHEMA,
                "evidence": _record(checks=_list(_FINDING, 1, 3)),
@@ -141,6 +143,31 @@ def check_charge(row: dict) -> None:
     split = token_split(row["task"], result) if state == "settled" else (0, 0)
     if digest(receipt["measured"]) != digest(split if status is not None else None):
         raise DataError("USAGE_DRIFT")
+
+
+@dataclass(frozen=True)
+class JournalTasks:
+    """Structured calls bound to one operation in the trial's existing gateway."""
+    gateway: "Gateway"
+    task: str
+    parent: str
+
+    async def exchange(self, request: TaskRequest) -> Result:
+        body, identity, limits, schema = prepare(request, _profiles(CONFIGS), SETTINGS.llm)
+        if self.task in FEEDBACK_TASKS and identity[-1] > limits.max_input_tokens:
+            raise DataError("INPUT_BUDGET")
+        data = await self.gateway.chat(self.task, self.parent, body)
+        used = usage_of(data["usage"])
+        message = qwen._response(data, used)
+        receipt = Receipt(*identity, used)
+        if message.finish_reason == "refusal":
+            raise DataError("SERVICE_REFUSAL")
+        if self.task in FEEDBACK_TASKS and message.finish_reason != "stop":
+            return Result(receipt, None, "INCOMPLETE_OUTPUT")
+        try:
+            return Result(receipt, _parse(message.text, schema), None)
+        except DataError as exc:
+            return Result(receipt, None, exc.code)
 
 
 class Gateway:
