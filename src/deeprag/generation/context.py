@@ -1,10 +1,12 @@
 """Sentence selection over the already fused top ten. No evaluation inputs."""
+import re
 from collections import Counter
 from dataclasses import dataclass, replace
 
 from deeprag.config import SETTINGS
 from deeprag.data.contracts import DataError, canonical
-from deeprag.query.constraints import normalize
+from deeprag.query.bridge import _PRONOUN
+from deeprag.query.constraints import contains, normalize, verb_forms
 from deeprag.retrieval.bm25 import tokenize
 from deeprag.retrieval.chunks import Chunk
 
@@ -12,6 +14,7 @@ from . import offline, qwen
 
 POLICY = "coverage-v1"
 LOCAL = "coverage-v2"
+ELIGIBILITY = "coverage-v2-eligibility"
 STOP = set("a an the of for on in at by to is are was were s who what which when where "
            "how did does do and or both".split())
 
@@ -65,7 +68,48 @@ def grouped_cost(hits, request, bound):
     return usage
 
 
-def refine(item, hits, baseline, *, subjects=(), binding=None, diagnostics=None):
+def _clues(question, queries, targets, hits):
+    """Bind a cue locally to a named subject or an implicit subject at the start."""
+    def words(text):
+        return [(verb_forms(w) or (w,))[0] for w in tokenize(text) if w not in STOP]
+
+    asked = {q: set(words(q)) for q in {normalize(q) for q in (question, *queries)}}
+    names = targets
+    if not names:
+        titles = {normalize(c.document_title) for c in hits}
+        names = {t for t in titles if terms(t) and any(contains(q, t) for q in asked)}
+    vocabulary = set().union(*asked.values())
+    entities = set().union(*(words(name) for name in names))
+    needs = {}
+    for name in names:
+        related = [tokens for q, tokens in asked.items() if contains(q, name)]
+        focus = set().union(*related) if related else asked[normalize(question)]
+        needs[name] = focus - entities
+
+    clues = {}
+    for c in hits:
+        title = normalize(c.document_title)
+        for i, text in zip(c.sentence_ids, c.sentences, strict=True):
+            body = normalize(text)
+            tokens = words(body)
+            # Unscoped terms can prevent a loss, but cannot qualify a candidate.
+            signals = {("", w) for w in tokens if w in vocabulary}
+            for name, wanted in needs.items():
+                for m in re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", body):
+                    adjacent = words(body[:m.start()])[-1:] + words(body[m.end():])[:1]
+                    signals.update((name, w) for w in adjacent if w in wanted)
+            # Only inherit the title for a leading cue, never past another subject.
+            start = 1 if _PRONOUN.match(body) else 0
+            if title in needs and start < len(tokens):
+                first = tokens[start]
+                if first in needs[title] and not any(n and w == first for n, w in signals):
+                    signals.add((title, first))
+            clues[c.document_id, i] = signals
+    return clues
+
+
+def refine(item, hits, baseline, *, subjects=(), binding=None, diagnostics=None,
+           eligibility_queries=None):
     """Keep the E6-v2 selection, regroup split chunks and try local repairs."""
     missing = [r for r in baseline.stats["skipped"] if r["reason"] == "BUDGET"]
     if not missing and diagnostics is None:
@@ -103,6 +147,13 @@ def refine(item, hits, baseline, *, subjects=(), binding=None, diagnostics=None)
     if not missing:
         return baseline
     usage = grouped_cost(hits, baseline.request, bound)
+    expand = eligibility_queries is not None
+    if expand:
+        clues = _clues(item.question, eligibility_queries, targets, hits)
+        covered = Counter(s for k in kept for s in clues[k])
+
+    def gain(k):
+        return sum(1 for s in clues[k] if s[0] and not covered[s]) if expand else 0
 
     def priority(r):
         if key(r) in anchors:
@@ -121,7 +172,7 @@ def refine(item, hits, baseline, *, subjects=(), binding=None, diagnostics=None)
 
     if diagnostics is not None:
         # A bridge repair can make a previously absent target title visible.
-        initial_eligible = {key(r) for r in missing if priority(r) < 2}
+        initial_eligible = {key(r) for r in missing if priority(r) < 2 or gain(key(r))}
     original = kept
     swapped = False
     while missing:
@@ -130,10 +181,12 @@ def refine(item, hits, baseline, *, subjects=(), binding=None, diagnostics=None)
         wanted = kept | {key(ref)}
         kind = priority(ref)
         direct = limit(wanted)
+        extra = gain(key(ref)) if kind == 2 else 0
+        risk_skips = 0
         attempts = []
         if direct is None:
             outcome = "added"
-        elif kind == 2:
+        elif kind == 2 and not extra:
             outcome = "ineligible"
         elif swapped:
             outcome = "swap_used"
@@ -142,18 +195,29 @@ def refine(item, hits, baseline, *, subjects=(), binding=None, diagnostics=None)
         else:
             outcome = "no_fit"
             for tail in tails:
+                if extra and any(covered[s] == 1 for s in clues[tail] - clues[key(ref)]):
+                    risk_skips += 1
+                    continue
                 blocked = limit(wanted - {tail})
                 attempts.append((tail, blocked))
                 if blocked is None:
                     wanted.remove(tail)
+                    if expand:
+                        covered.subtract(clues[tail])
                     swapped = True
                     outcome = "swapped"
                     break
+            if not attempts:
+                outcome = "risk"
         if diagnostics is not None:
             diagnostics["trials"][key(ref)] = dict(
                 kind=("bridge", "target", "ordinary")[kind], initial_eligible=key(ref) in initial_eligible,
                 direct=direct, attempts=attempts, outcome=outcome)
+            if expand:
+                diagnostics["trials"][key(ref)].update(new_clues=extra, risk_skips=risk_skips)
         if outcome in ("added", "swapped"):
+            if expand:
+                covered.update(clues[key(ref)])
             kept = wanted
             titles.add(normalize(ref["title"]))
     if kept == original:
@@ -174,7 +238,8 @@ def refine(item, hits, baseline, *, subjects=(), binding=None, diagnostics=None)
         diagnostics["new_bound"] = actual[1]
     skipped = [r for r in baseline.stats["skipped"] if key(r) not in kept]
     skipped.extend(dict(r, reason="LOCAL_SWAP") for r in refs if key(r) not in kept)
-    result.stats.update(policy=LOCAL, retrieved=baseline.stats["retrieved"], skipped=skipped)
+    result.stats.update(policy=ELIGIBILITY if expand else LOCAL,
+                        retrieved=baseline.stats["retrieved"], skipped=skipped)
     return result
 
 
