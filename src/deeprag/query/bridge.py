@@ -8,14 +8,9 @@ from deeprag.data.contracts import DataError
 from deeprag.generation.offline import QuestionInput, pack
 from deeprag.retrieval.chunks import Chunk
 
-from .constraints import bridge_role, contains, normalize, safe, verb_forms
+from .constraints import bridge_role, contains, normalize, printable_evidence, safe, verb_forms
 from .contracts import BindingResult, Plan, QueryContext, Receipt, Source, Window
 from .tasks import BridgeRequest
-
-
-def printable_evidence(value: str) -> bool:
-    """Allow the frozen corpus's NBSP and left-to-right mark without editing evidence."""
-    return value.replace("\u00a0", " ").replace("\u200e", " ").isprintable()
 
 
 def pack_window(context: QueryContext, query: str, hits: Sequence[Chunk]) -> Window:

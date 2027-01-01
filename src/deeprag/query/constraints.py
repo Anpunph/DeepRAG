@@ -20,6 +20,11 @@ def normalize(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", text).casefold().split())
 
 
+def printable_evidence(value: str) -> bool:
+    """Allow the frozen corpus's NBSP and left-to-right mark without editing evidence."""
+    return value.replace("\u00a0", " ").replace("\u200e", " ").isprintable()
+
+
 def contains(text: str, part: str) -> bool:
     return bool(re.search(r"(?<!\w)" + re.escape(part) + r"(?!\w)", text))
 
