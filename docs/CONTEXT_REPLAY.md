@@ -1,6 +1,6 @@
 # P5-01 · Development 上下文回放
 
-## 云端命令
+## 云端同轨迹对照
 
 在含本轮代码的 Linux 工作树根目录执行。沿用 [E6 配对](E6_PAIR.md)的四个原始封存摘要，顺序为 d-natural、p-natural、d-equal、p-equal。可从原评分汇总的 `batches[批次名].checksum` 读取。
 
@@ -13,29 +13,27 @@ export PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUT
 PY="$PWD/.venv/bin/python"
 WORK=/workspace/deeprag-data/acceptance/e6-v2-pairs
 git rev-parse HEAD
-"$PY" -m pytest -q -p no:cacheprovider tests/phase5/test_context.py \
-  tests/phase4/test_e6_pair.py::test_development_refs_verify_answers_against_pinned_manifest
 read -r DN PN DE PE < <("$PY" -c '
 import json, sys
 with open(sys.argv[1]) as f:
     batches = json.load(f)["batches"]
 print(*(batches[b]["checksum"] for b in ("d-natural", "p-natural", "d-equal", "p-equal")))
 ' "$WORK/evaluation/summary.json")
-"$PY" -m deeprag.experiments.context_replay "$DN" "$PN" "$DE" "$PE"
+"$PY" -m deeprag.experiments.context_replay --eligibility "$DN" "$PN" "$DE" "$PE"
 ```
 
-读取原四包及同一冻结清单下的 `private/Development/evaluation.json` 和 `visible/Development/documents.json`。新输出在 `$WORK/coverage-v2-diagnostics/`，每批一个逐题 JSON，四组和总计见 `summary.json`。原 `evaluation/`、`coverage-v1/`、`coverage-v2/` 保留。
+读取原四包及同一冻结清单下的 `private/Development/evaluation.json` 和 `visible/Development/documents.json`。`--eligibility` 一次回放同时计算原版 v2 和候选资格优化版，输出到 `$WORK/coverage-v2-eligibility/`，每批一个逐题 JSON，四组和总计见 `summary.json`。不带该参数时沿用原诊断入口及 `coverage-v2-diagnostics/` 目录。无需重新检索或覆盖旧结果。
 
 四个原始运行包可直接复用，评分时才关联原文。旧版单题合成评分包若只保存标题和句号，缺少 `support` 时新版评分会报告 `NO_REFERENCE`。历史归档沿用原版本和口径。
 
-在原 v2 逐题结果所在机器对比封存摘要、题序、不可复算状态、引文映射、跳过记录和双预算消耗。只打印汇总，预期各组 `decision_diffs` 为零。
+以下脚本将本次原版 v2 对照与已归档的诊断逐题比较，核对封存摘要、题序、不可复算状态、引用映射、跳过记录和双预算消耗。各组 `decision_diffs` 预期为零。优化版相对原版的变化另见 `vs_v2`。
 
 ```bash
 "$PY" - "$WORK" <<'PY'
 import json, sys
 from pathlib import Path
 work = Path(sys.argv[1])
-old, new = work / "coverage-v2", work / "coverage-v2-diagnostics"
+old, new = work / "coverage-v2-diagnostics", work / "coverage-v2-eligibility"
 def read(folder, name):
     return json.loads((folder / (name + ".json")).read_text())
 def decision(row):
@@ -47,9 +45,28 @@ for name, batch in read(new, "summary")["batches"].items():
     left, right = read(old, name), read(new, name)
     assert archive[name]["checksum"] == batch["checksum"]
     assert [r["sample_id"] for r in left] == [r["sample_id"] for r in right]
-    print(name, "decision_diffs", sum(decision(a) != decision(b) for a, b in zip(left, right)))
+    print(name, "decision_diffs", sum(decision(a) != decision(b) for a, b in zip(left, right)),
+          "vs_v2", batch["vs_v2"])
 PY
 ```
+
+## 普通句替换资格
+
+两版分别从同一份历史装箱开始。优化版向 [refine](../src/deeprag/generation/context.py) 传入实际执行的各跳查询 `eligibility_queries`。桥接来源、缺席目标首句、普通句的顺序不变。所有句子仍先尝试直接补入，仅调整放不下的普通句能否换入。
+
+- 按原问及各跳查询，把去停用词、去实体名后的查询词关联到规划主体和已绑定实体。没有显式目标时，从问题中匹配前十文档的完整标题。复用现有分词及动词变形表，同一实体与查询词的组合只记一次。
+- 实体在正文中明确出现时，只检查去除停用词后紧邻实体左右的查询词。标题回退只看句首第一个实词，可略过开头的代词，已有明确归属的词不再分给标题。例如 `She was born in London.` 可以承接人物标题，`Her brother Paul was born in Rome.` 中的 `born` 不归给标题人物。
+- 只出现查询词而无法关联实体时，该词仍参与换出风险判断，不能单独赋予普通句换入资格。直接补句和成功替换都会更新当前覆盖。
+- 普通句带来至少一组新线索时，按原尾句逆序尝试。保留原有保护和双预算。若移除尾句会丢失某个查询词或实体与查询词组合的唯一正文依据，且换入句未补回，则跳过该尾句。每题仍至多成功替换一次。
+
+这是词面判断。插入语、远距离关系和近义改写可能漏掉，代词指向也可能有歧义。没有独有查询词的尾句仍可能是必要证据。
+
+### 如何读对照结果
+
+- `simulated`、`repairs` 及顶层 `changed` 等继续描述原版 v2。看 `eligibility` 的完整率、保留率、跨跳覆盖及预算消耗。按[已归档诊断](RESULTS.md#p5-01-评分修正与装箱诊断)核对原版四组 400 题次、399 次配对、装全 341 次、成功替换 0 次。
+- `vs_v2` 逐题对照优化版与原版。`changed` 计可见句集合变化，`gained`、`dropped` 计新增和丢失的标准句次。优化版装全数应等于原版装全数加 `recovered` 减 `degraded`。补全和退化分别看，部分证据丢失也会计入 `dropped`。
+- `eligible_ordinary` 和 `eligible_outcomes` 统计直接补入失败且有新线索的普通句及其结果。`risk_skips` 计为保留唯一线索跳过的尾句次数，全部可移除尾句都被跳过时结果为 `risk`。实际进入预算检查的次数见 `attempts`，成功替换题次见 `swaps`。逐题 `eligibility.trials` 可核查新线索数、尝试顺序和结局。
+- 两版选句后才关联标准证据。`missed_eligible` 和 `missed_outcomes` 追踪历史前十找全却漏装的 63 条标准句中新增资格的数量和全部漏句的处理结果。若有空句，按 `empty` 计入漏句分母，不计替换尝试。`single_gap_complete / single_gap_n` 单看原诊断中存在未保护换出选项、原候选无替换资格的 25 个单句缺口题次。实际净变化按全组分母计算。
 
 ## 同轨迹复验
 

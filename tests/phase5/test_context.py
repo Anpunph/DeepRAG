@@ -186,7 +186,7 @@ def test_target_exchange_cannot_bypass_input_bound():
     assert trial["attempts"] == [((left.document_id, 1), "TOKEN_BOUND")]
 
 
-def single_gap(subjects, filler, sentence, bridge=None):
+def single_gap(subjects, filler, sentence, bridge=None, *, compare=False):
     data = fixture("p-equal")
     result = data["samples"][0]["result"]
     left, = windows("L", ("Lead.", filler))
@@ -202,7 +202,15 @@ def single_gap(subjects, filler, sentence, bridge=None):
                   packed=asdict(offline.pack(ITEM, hits, fits=context.fits)),
                   plan=dict(subjects=subjects), binding=binding)
     refs = references(data["ids"], [["T", 0]], hits)
-    return batch_rows(json.loads(json.dumps(data)), "p-equal", refs)
+    return batch_rows(json.loads(json.dumps(data)), "p-equal", refs, compare=compare)
+
+
+def test_empty_miss_keeps_the_same_denominator_without_a_swap_trial():
+    rows = single_gap(["T"], "Short.", " ", compare=True)
+    report = summarize(rows, compare=True)
+    assert report["repairs"]["missed_lines"] == 1
+    assert report["vs_v2"]["missed_outcomes"] == {"empty": 1}
+    assert not rows[0]["eligibility"]["trials"]
 
 
 def test_hypothetical_swap_uses_target_eligibility_before_the_actual_bridge_swap():
@@ -255,6 +263,155 @@ def test_bridge_repair_already_covers_target_without_evicting_a_tail():
     new = context.refine(ITEM, hits, old, subjects=("Atlas",), binding=binding)
     assert [(r["chunk_id"], r["sent_id"]) for r in new.mapping.values()] == [
         (left.chunk_id, 0), (left.chunk_id, 1), (right.chunk_id, 0), (target.chunk_id, 1)]
+
+
+def test_eligibility_replay_pairs_existing_target_relation_and_counts_regressions():
+    data = fixture("p-natural")
+    result = data["samples"][0]["result"]
+    archive, = windows("Archive", ("Index.", "x" * 1145))
+    film, = windows("Atlas", ("A film.", "It was directed by Jane."))
+    hits = [archive, film]
+    ids = [c.chunk_id for c in hits]
+    result.update(traces=[dict(query="Who directed Atlas?", chunks={c.chunk_id: c.visible() for c in hits},
+                               reranked=[[cid, 1] for cid in ids])],
+                  ranking=dict(order=ids, origins={cid: [dict(hop=1, rank=i)] for i, cid in enumerate(ids, 1)}),
+                  packed=asdict(offline.pack(ITEM, hits, fits=context.fits)),
+                  plan=dict(subjects=["Atlas"]), binding=None)
+    data = json.loads(json.dumps(data))
+
+    def run(title, compare=True):
+        refs = references(data["ids"], [[title, 1]], hits)
+        return batch_rows(data, "p-natural", refs, compare=compare)
+
+    base = run("Atlas", False)
+    rows = run("Atlas")
+    report = summarize(rows, compare=True)
+    assert {k: v for k, v in rows[0].items() if k != "eligibility"} == base[0]
+    assert {k: v for k, v in report.items() if k not in ("eligibility", "vs_v2")} == summarize(base)
+    assert report["paired"] == 1 and report["eligibility"]["fixed_rate"] == 1 / 3
+    diff = report["vs_v2"]
+    assert diff["changed"] == diff["recovered"] == diff["gained"] == diff["swaps"] == 1
+    assert diff["single_gap_complete"] == diff["single_gap_n"] == diff["missed_eligible"] == 1
+    assert diff["eligible_ordinary"] == 1
+    assert diff["eligible_outcomes"] == diff["missed_outcomes"] == {"swapped": 1}
+    assert rows[0]["eligibility"]["mapping"]["S3"]["sent_id"] == 1
+    # Only the scoring reference changes. The same swap now loses a supporting sentence.
+    alternative = run("Archive")
+    for field in ("mapping", "skipped", "trials"):
+        assert rows[0]["eligibility"][field] == alternative[0]["eligibility"][field]
+    loss = summarize(alternative, compare=True)["vs_v2"]
+    assert loss["degraded"] == loss["dropped"] == 1 and loss["recovered"] == 0
+    json.dumps([rows, report])
+
+
+def test_comparison_preserves_subject_specific_coverage_and_only_swaps_once():
+    item = offline.QuestionInput("compare", "Were Alpha and Beta born in the same city?")
+    archive, = windows("Archive", ("Index.", "An unrelated archive note."))
+    alpha, = windows("Alpha", ("Born in Rome.",))
+    beta, = windows("Beta", ("Biography.", "Born in Rome.", "Born in Italy.", "City of residence is Turin."),
+                    size=4)
+    hits = [archive, alpha, beta]
+    budget = offline.pack(item, [archive, alpha], budget=1200).stats["used"] + len("[Beta]\n[S4] Biography.\n")
+    old = offline.pack(item, hits, budget=budget)
+    audit = {}
+    new = context.refine(item, hits, old, subjects=("Alpha", "Beta"), diagnostics=audit,
+                         eligibility_queries=["Alpha born", "Beta born", "Beta born"])
+    trials = audit["trials"]
+    assert trials[beta.document_id, 1]["new_clues"] == 1
+    assert [trials[beta.document_id, i]["outcome"] for i in (1, 2, 3)] == [
+        "swapped", "ineligible", "swap_used"]
+    assert new.stats["policy"] == context.ELIGIBILITY
+    assert new.request.context.count("Born in Rome.") == 2
+    assert new.request.allowed == tuple(new.mapping) and new.stats["used"] <= budget
+    assert sum(s["reason"] == "LOCAL_SWAP" for s in new.stats["skipped"]) == 1
+
+
+def test_relation_needs_a_matching_subject_and_not_just_a_query_word():
+    archive, = windows("Archive", ("Jane.", "A long and unrelated article from the collection.",
+                                   "Another film was directed by Pat."))
+    film, = windows("Atlas", ("A film.", "It was directed by Jane."))
+    first = replace(archive, sentences=archive.sentences[:2], sentence_ids=archive.sentence_ids[:2])
+    budget = offline.pack(ITEM, [first]).stats["used"] + len("[Atlas]\n[S3] A film.\n")
+    hits = [archive, film]
+    old = offline.pack(ITEM, hits, budget=budget)
+    binding = dict(status="found", entity="Jane", sources=[dict(document_id=archive.document_id, sent_id=0)])
+    audit = {}
+    new = context.refine(ITEM, hits, old, subjects=("Atlas",), binding=binding,
+                         eligibility_queries=QUERIES, diagnostics=audit)
+    assert audit["trials"][archive.document_id, 2]["outcome"] == "ineligible"
+    assert audit["trials"][film.document_id, 1]["outcome"] == "swapped"
+    assert new.mapping["S3"]["document_id"] == film.document_id
+    assert new.request.context.endswith("[S3] It was directed by Jane.\n")
+
+
+@pytest.mark.parametrize("tail,outcome", [
+    ("The director of Atlas was a local filmmaker.", "risk"),
+    ("A much longer unrelated note from the archive.", "swapped"),
+])
+def test_ordinary_swap_keeps_unique_clues_and_protected_lines(tail, outcome):
+    archive, = windows("Archive", ("Index.", "Bridge.", tail))
+    person, = windows("Jane", ("Biography.", "Born in Rome."))
+    hits = [archive, person]
+    binding = dict(status="found", entity="Jane", sources=[dict(document_id=archive.document_id, sent_id=1)])
+    budget = offline.pack(ITEM, [archive]).stats["used"] + len("[Jane]\n[S4] Biography.\n")
+    old = offline.pack(ITEM, hits, budget=budget)
+    audit = {}
+    new = context.refine(ITEM, hits, old, eligibility_queries=QUERIES, subjects=("Atlas",),
+                         binding=binding, diagnostics=audit)
+    trial = audit["trials"][person.document_id, 1]
+    assert trial["outcome"] == outcome and trial["risk_skips"] == int(outcome == "risk")
+    assert (new is old) == (outcome == "risk")
+    assert all(line in new.request.context for line in ("Index.", "Bridge.", "Biography."))
+
+
+@pytest.mark.parametrize("other,answer", [
+    ("Her brother Paul was born in Rome.", "Jane Doe was born in London."),
+    ("Jane Doe's colleague was born in Lima.", "She was born in London."),
+])
+def test_someone_elses_attribute_does_not_block_a_real_swap(other, answer):
+    item = offline.QuestionInput("one", "Where was Jane Doe born?")
+    archive, = windows("Archive", ("Index.", "An unrelated entry from the local collection."))
+    person, = windows("Jane Doe", (other, answer))
+    hits = [archive, person]
+    budget = offline.pack(item, [archive]).stats["used"] + len(f"[Jane Doe]\n[S3] {other}\n")
+    old = offline.pack(item, hits, budget=budget)
+    assert context.refine(item, hits, old) is old
+    audit = {}
+    new = context.refine(item, hits, old, eligibility_queries=(), diagnostics=audit)
+    trial = audit["trials"][person.document_id, 1]
+    assert trial["new_clues"] == 1 and trial["outcome"] == "swapped"
+    assert new.request.context.endswith(f"[S3] {answer}\n")
+    assert new.mapping["S3"]["document_id"] == person.document_id
+    assert new.stats["skipped"] == [dict(old.mapping["S2"], reason="LOCAL_SWAP")]
+
+
+def test_unrelated_title_match_does_not_hide_a_unique_subject_clue():
+    item = offline.QuestionInput("compare", "Where were Jane Doe and Rae Lee born?")
+    archive, = windows("Archive", ("Jane Doe and Rae Lee.", "Jane Doe was born in London, England."))
+    jane, = windows("Jane Doe", ("Her brother Paul was born in Rome.",))
+    rae, = windows("Rae Lee", ("Biography.", "Rae Lee was born in Paris."))
+    hits = [archive, jane, rae]
+    budget = offline.pack(item, hits[:2]).stats["used"] + len("[Rae Lee]\n[S4] Biography.\n")
+    old = offline.pack(item, hits, budget=budget)
+    audit = {}
+    new = context.refine(item, hits, old, subjects=("Jane Doe", "Rae Lee"),
+                         eligibility_queries=(), diagnostics=audit)
+    trial = audit["trials"][rae.document_id, 1]
+    assert trial["outcome"] == "risk" and trial["risk_skips"] == 1
+    assert not trial["attempts"] and new is old
+
+
+def test_title_fallback_uses_original_question_and_still_checks_both_limits():
+    item = offline.QuestionInput("one", "Who wrote Atlas?")
+    source, = windows("Archive", ("Index.", "x" * 950))
+    book, = windows("Atlas", ("A book.", "Written by " + "界" * 700))
+    hits = [source, book]
+    old = offline.pack(item, hits, fits=context.fits)
+    audit = {}
+    assert context.refine(item, hits, old, eligibility_queries=(), diagnostics=audit) is old
+    trial = audit["trials"][book.document_id, 1]
+    assert trial["new_clues"] == 1 and trial["direct"] == "BUDGET"
+    assert trial["attempts"] == [((source.document_id, 1), "TOKEN_BOUND")]
 
 
 @pytest.mark.parametrize("batch", BATCHES)
