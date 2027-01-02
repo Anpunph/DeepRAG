@@ -50,7 +50,7 @@ def schedule(split: str, protocol: str, comparison: str) -> tuple[str, ...]:
         return ("e4_equal", "e5_equal", "e6_equal")
     if mixed and comparison != "e6_v2_natural":
         raise DataError("INVALID_COMPARISON")
-    if comparison in E7 and split == "Development":
+    if comparison in E7 and (comparison == "e7_natural" or split == "Development"):
         return (comparison.replace("e7_", "e6_v2_"), comparison)
     if comparison in (*E5_V2, *E6_V2) and (comparison.endswith("_natural") or split == "Development"):
         return (comparison.replace("_v2_", "_"), comparison)
@@ -287,18 +287,33 @@ def _key(service: str) -> str:
     return token
 
 
+REVIEW_STAGES = ("evidence", "verification", "evidence_after", "verification_after")
+
+
 def _partial(journal):
     """Keep completed evidence and work on a failed trial, never a rejected answer."""
     prefix = journal.key + "/"
     with journal.tx() as state:
         saved = {k[len(prefix):]: v["output"] for k, v in state["nodes"].items() if k.startswith(prefix)}
     traces = [saved[k] for k in ("retrieve_1", "retrieve_2", "retrieve_3") if k in saved]
-    reviews = [saved[k] for k in ("evidence", "verification", "evidence_after", "verification_after")
-               if k in saved]
+    reviews = [saved[k] for k in REVIEW_STAGES if k in saved]
     suffix = "_after" if traces and traces[-1]["decision"]["source"] == "feedback" else ""
     return dict(saved.get("initial_route", {}), plan=saved.get("plan"), binding=saved.get("bridge"),
                 traces=traces, reviews=reviews, feedback=saved.get("feedback"),
                 ranking=saved.get("merge" + suffix, {}), packed=saved.get("pack" + suffix, {}))
+
+
+def _smoke_reviews(journal):
+    # Local checks can finish or fail without a service call. Count the stage once.
+    prefix = journal.key + "/"
+    with journal.tx() as state:
+        failed = next((k for k in REVIEW_STAGES if prefix + k in state["active"]), None)
+        answers = [state["nodes"].get(prefix + key, {}).get("output")
+                   for key in ("answer", "answer_after")]
+    changed = None
+    if all(a and not a["error"] for a in answers):
+        changed = answers[0]["answer"].strip() != answers[1]["answer"].strip()
+    return dict(failed_review=failed, answer_changed=changed)
 
 
 async def _sample(batch, trial, resources, client, mock, natural, sparse, *, e7_pair=False):
@@ -360,6 +375,8 @@ async def _sample(batch, trial, resources, client, mock, natural, sparse, *, e7_
                       candidates=sum(t["work"]["candidates"] for t in traces),
                       logical_pairs=sum(t["work"]["pairs"] for t in traces))
         if e7_pair:
+            if trial.scope.split == "Smoke" and trial.arm in E7:
+                sample.update(_smoke_reviews(journal))
             if error:
                 sample["partial"] = partial
                 # A settled reply can still fail the sample's citation or evidence checks.

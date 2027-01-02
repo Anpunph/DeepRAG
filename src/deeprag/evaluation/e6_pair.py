@@ -1,4 +1,4 @@
-"""Aggregate verified Development pairs without exporting sample data."""
+"""Aggregate verified HotpotQA pairs without exporting sample data."""
 from collections import Counter
 
 from deeprag.data.contracts import DataError
@@ -9,6 +9,21 @@ from .paired import ratio
 
 def _rate(count, n):
     return dict(count=count, n=n, rate=ratio(count, n))
+
+
+def _review_validity(rows):
+    from deeprag.multihop.experiment import REVIEW_STAGES
+
+    validity = {}
+    for stage in REVIEW_STAGES:
+        completed = [r for r in rows if stage in r["feedback"]["reviews"]]
+        failed = [r for r in rows if r["feedback"]["failed_review"] == stage]
+        # Local decisions (e.g. noanswer) need no model. A retry is still one judgment.
+        sent = sum(stage in r["tasks"] for r in completed)
+        validity[stage] = dict(_rate(len(completed), len(completed) + len(failed)),
+                               model=_rate(sent, sent + sum(stage in r["tasks"] for r in failed)),
+                               failures=dict(Counter(r["failure"] for r in failed)))
+    return validity
 
 
 def _arm(arm):
@@ -52,6 +67,10 @@ def _arm(arm):
             comparable=len(changes), gains=sum(not x["before"] and x["after"] for x in changes),
             losses=sum(x["before"] and not x["after"] for x in changes),
             sentences={k: sum(x[k] for x in changes) for k in ("added", "lost", "gold_added", "gold_lost")})
+        if "failed_review" in records[0]:
+            answers = [x["answer_changed"] for x in records if x["answer_changed"] is not None]
+            summary["feedback"].update(review_validity=_review_validity(rows),
+                                       answer_changes=_rate(sum(answers), len(answers)))
     return summary
 
 

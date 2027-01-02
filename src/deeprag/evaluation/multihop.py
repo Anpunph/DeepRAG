@@ -207,6 +207,9 @@ def _arm(rows, references, scorer, raw, *, pair_profile=None):
                                completed=len(observed["traces"]))
             if row["trial"]["arm"] in E7:
                 details[-1]["feedback"] = _feedback_details(observed, catalogs[key], ref)
+                if row["trial"]["scope"]["split"] == "Smoke":
+                    details[-1]["feedback"].update(failed_review=row["failed_review"],
+                                                   answer_changed=row["answer_changed"])
     original = None
     if not raw:
         exported, gold, citations = hotpot.export(references, predictions, maps, catalogs)

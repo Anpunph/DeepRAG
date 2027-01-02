@@ -70,6 +70,7 @@ async def _pack(state: State, runtime: Runtime[Execution]) -> dict:
             return dict(updates, **_refuse(state, "NO_NEW_EVIDENCE"))
     task = "evidence_after" if after else "evidence"
     parent = digest([parent, asdict(packed)])
+    journal.begin(task, parent)
     result = await assess(packed, JournalTasks(ctx.gateway, task, parent), state.get("plan"))
     updates.update(_review(state, ctx, task, parent, result))
     if after and state["check"].status == "conflict" and result.status == "sufficient":
@@ -91,6 +92,7 @@ async def _answer(state: State, runtime: Runtime[Execution]) -> dict:
     prediction = Prediction(**output["prediction"])
     parent = digest([state["parent"], output["prediction"]])
     task = "verification_after" if after else "verification"
+    ctx.gateway.journal.begin(task, parent)
     result = await verify(state["trial"].item, packed, prediction, ctx.resources.index.catalog,
                           JournalTasks(ctx.gateway, task, parent))
     return dict(output=output, **_review(state, ctx, task, parent, result))

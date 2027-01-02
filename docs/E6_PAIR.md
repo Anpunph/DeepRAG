@@ -1,4 +1,4 @@
-# Development 配对命令
+# HotpotQA 配对命令
 
 在仓库根目录的 Linux Bash 中设置运行环境。
 
@@ -141,3 +141,41 @@ e7_pair_batch run "$BATCH" --approved-binding "$APPROVED" --confirmed-free-data
 ```
 
 `outcomes` 按阶段、历史错误或成功、复验错误或判断汇总。`usage` 含实际请求、Token 和名义费用计量单位，`nominal_cny` 以元计。选样、上界及解释见[复验方案](EVALUATION_PLAN.md#e7-评审专项复验)。
+
+## 6. E7 双协议 Smoke
+
+使用页首无凭据环境。独立工作树没有 `.venv` 时，当前云端可设 `PY=/workspace/DeepRAG-smoke/.venv/bin/python`。以下在历史 Lite 副本上预检，每批 20 对。版本取自建库窗口，预检只确认本地兼容性，无法确认当前托管部署与历史窗口一致。真实运行沿用[资产复用规则](DESIGN.md#7-缓存持久化与重建)，若切换资产或窗口，使用相应目录和版本重新取得绑定。
+
+```bash
+SMOKE_LITE=$(mktemp -d)
+cp "$ROOT/acceptance/p4-smoke20/flat.db" "$SMOKE_LITE/flat.db"
+ENC_REV=BAAI/bge-m3@phase4-smoke20-da3e78b-01
+RANK_REV=BAAI/bge-reranker-v2-m3@phase4-smoke20-da3e78b-01
+LIMIT_SECONDS=14400
+e7_smoke_batch() {
+  "$PY" -m deeprag.experiments.e6_pair --e7 --smoke "$@" \
+    --lite "$SMOKE_LITE" \
+    --encoder "$ROOT/acceptance/p201-1uBAJHD4/tokenizer.json" \
+    --scorer "$ROOT/acceptance/p204-tJRCwI9G/tokenizer.json" \
+    --embedding-revision "$ENC_REV" --rerank-revision "$RANK_REV" \
+    --seconds "$LIMIT_SECONDS"
+}
+e7_smoke_batch plan d-natural
+e7_smoke_batch plan p-natural
+```
+
+后续获准调用时，在同一配置下使用两批各自的 `binding`。中断后只重跑未封存批次的原命令，按原账本续跑。
+
+```bash
+e7_smoke_batch run d-natural --approved-binding "$D_BINDING" --confirmed-free-data
+e7_smoke_batch run p-natural --approved-binding "$P_BINDING" --confirmed-free-data
+```
+
+回到无凭据环境，分别将两批返回的 `checksum` 设为 `DN`、`PN`，按 Distractor、Pooled 顺序评分及独立复算。
+
+```bash
+"$PY" -m deeprag.experiments.e6_pair --e7 --smoke score "$DN" "$PN"
+"$PY" -m deeprag.experiments.e6_pair --e7 --smoke replay "$DN" "$PN"
+```
+
+账本使用 `$ROOT/runs/p303-mock-v1/p306-e7-smoke20-<批次名>-<题序>/`。封存包写入 `$ROOT/acceptance/e7-smoke/<批次名>.json`，逐题评分和 `summary.json` 写入同目录下的 `evaluation/`。分协议查看[指标和预算](EVALUATION_PLAN.md#e7-端到端-smoke)。
