@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from deeprag.data.contracts import DataError
+from deeprag.query.constraints import printable_evidence
 from deeprag.query.contracts import Receipt, Source
 from deeprag.query.tasks import VerificationRequest, has_text
 from deeprag.retrieval.chunks import Chunk
@@ -76,12 +77,19 @@ def _evidence(sources: tuple[Source, ...]) -> str:
     return "".join(lines)
 
 
-def _claims(answer, rows, lines):
+def _claims(request, rows, lines):
     # A partial transcription could silently drop a qualifier or an unsupported claim.
+    answer = request.answer
     checks = []
     offset = 0
     for row in rows:
         claim = row["claim"]
+        if len(rows) == 1 and claim == "ALL":
+            if not request.allow_all:
+                raise DataError("CLAIM_MISMATCH")
+            claim = answer
+            if not printable_evidence(claim):
+                raise DataError("INVALID_STRING_CLAIM_CHARACTER")
         start = answer.find(claim, offset)
         if start == -1 or answer[offset:start].strip():
             raise DataError("CLAIM_MISMATCH")
@@ -137,12 +145,13 @@ async def verify(item: QuestionInput, packed: Packed, prediction: Prediction,
 
     receipt = None
     try:
-        request = VerificationRequest(item.question, answer, _evidence(sources))
+        lines = {s.ref: s.text for s in sources}
+        request = VerificationRequest(item.question, answer, _evidence(sources), tuple(lines))
         result = await tasks.exchange(request)
         receipt = result.receipt
         if result.error:
             return Verification("error", "valid", sources, receipt=receipt, error=result.error)
-        checks = _claims(answer, result.content["claims"], {s.ref: s.text for s in sources})
+        checks = _claims(request, result.content["claims"], lines)
     except DataError as exc:
         return Verification("error", "valid", sources, receipt=receipt, error=exc.code)
     return Verification(_status(checks), "valid", sources, checks, receipt)

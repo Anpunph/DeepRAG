@@ -95,7 +95,7 @@ def chat_limit(task: str, body: bytes) -> tuple[Cap, int, int]:
     obj = json.loads(body)
     kind = task.removesuffix("_after")
     names = {"plan": "plan_v2", "bridge": "bridge_v1", "answer": "answer_citations",
-             "evidence": "evidence_v1", "verification": "verification_v1", "feedback": "feedback_v1"}
+             "evidence": "evidence_v2", "verification": "verification_v2", "feedback": "feedback_v1"}
     model = SETTINGS.llm
     if (kind not in names or obj["response_format"]["json_schema"]["name"] != names[kind]
             or obj["model"] != model.model

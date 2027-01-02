@@ -121,13 +121,14 @@ e7_pair_batch run "$BATCH" --approved-binding "$APPROVED" --confirmed-free-data
 ```bash
 "$PY" -m pytest -q -rs -p no:cacheprovider --data-root "$ROOT" \
   tests/phase5/test_assessment.py tests/phase5/test_verification.py \
+  tests/phase5/test_feedback.py::test_repeated_full_evidence_fits_without_losing_gap_links \
   tests/phase5/test_e7_pair.py::test_review_schema_error_survives_projection_resume_and_scoring \
   tests/phase5/test_e7_pair.py::test_verification_projection_keeps_only_controlled_schema_errors \
   tests/phase5/test_e7_pair.py::test_review_probe_reuses_only_original_judgment_inputs
 "$PY" -m deeprag.experiments.review_probe plan
 ```
 
-`plan` 输出 13 次初判、7 次验答及预算绑定。后续获批后，仅在注入 `RAG_LLM_API_KEY` 的环境中用该绑定运行或续跑。使用独立账本 `$ROOT/runs/p303-mock-v1/e7-review-94fea2a/`，已结算的操作复用原回执。已结算的内容过滤记为样本技术失败 `SERVICE_REFUSAL`，其余样本继续。
+第二轮 `plan` 输出 `run=e7-review-94fea2a-r2`、13 次初判、7 次验答和新绑定。后续获批后，仅在注入 `RAG_LLM_API_KEY` 的环境中用该绑定运行或续跑。使用独立账本 `$ROOT/runs/p303-mock-v1/e7-review-94fea2a-r2/`，已结算的操作复用原回执。已结算的内容过滤记为样本技术失败 `SERVICE_REFUSAL`，其余样本继续。
 
 ```bash
 "$PY" -m deeprag.experiments.review_probe run \

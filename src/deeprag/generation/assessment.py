@@ -88,22 +88,25 @@ def _claim_key(text: str) -> str:
 
 
 def grounded_citations(row, lines):
-    """Validate judge quotes within the caller's allowed evidence subset."""
+    """Bind selected IDs to visible originals, checking both sides of a dispute."""
     kind = row["finding"]
-    citations = row["citations"]
-    refs = tuple(c["ref"] for c in citations)
-    quotes = tuple(c["quote"] for c in citations)
+    refs = tuple(row["refs"])
+    sides = tuple(row["sides"])
     if any(ref not in lines for ref in refs):
         raise DataError("INVALID_REFERENCE")
-    if any(quote not in lines[ref] for ref, quote in zip(refs, quotes, strict=True)):
-        raise DataError("QUOTE_MISMATCH")
     if kind in ("supported", "partial", "contradicted") and not refs:
         raise DataError("MISSING_SUPPORT")
+    quotes = tuple(lines[r] for r in refs)
     if kind == "conflict":
-        # Two copies of one sentence cannot establish opposing claims.
-        if (len({_claim_key(lines[r]) for r in refs}) < 2
-                or len({_claim_key(q) for q in quotes}) < 2):
+        # A third sentence establishing a bridge cannot stand in for an opposing side.
+        if (len({_claim_key(q) for q in quotes[:2]}) != 2
+                or len({_claim_key(q) for q in sides}) != 2):
             raise DataError("MISSING_CONFLICT_SIDES")
+        if any(q not in line for q, line in zip(sides, quotes[:2], strict=True)):
+            raise DataError("QUOTE_MISMATCH")
+        quotes = sides + quotes[2:]
+    elif sides:
+        raise DataError("QUOTE_MISMATCH")
     return refs, quotes
 
 
@@ -130,7 +133,7 @@ async def assess(packed: Packed, tasks, plan: Plan | None = None) -> Assessment:
                        for t, q in zip(("Q", "1", "2"), (request.question, *steps)))
         return Assessment("insufficient", checks, None)
 
-    review = EvidenceRequest(request.question, steps, request.context)
+    review = EvidenceRequest(request.question, steps, request.context, tuple(lines))
     result = await tasks.exchange(review)
     if result.error:
         return Assessment("error", (), result.receipt, result.error)

@@ -235,7 +235,8 @@ def test_review_probe_reuses_only_original_judgment_inputs(monkeypatch, filtered
 
     args = params("d-natural", ("one", "two"))
     script = Script(post=True)
-    failures = {"evidence_v1": {}, "verification_v1": {"claims": []}}
+    assert probe.RUN == "e7-review-94fea2a-r2"
+    failures = {"evidence_v2": {}, "verification_v2": {"claims": []}}
     originals = []
 
     def respond(request):
@@ -298,16 +299,16 @@ def test_review_schema_error_survives_projection_resume_and_scoring(scorer):
     script = Script()
 
     def reply(path, body, n):
-        if path == "completions" and body["response_format"]["json_schema"]["name"] == "evidence_v1":
-            return envelope(dict(checks=[dict(target=t, finding="private-invalid-value",
-                                              detail="bad", citations=[]) for t in ("Q", "1", "2")]))
+        if path == "completions" and body["response_format"]["json_schema"]["name"] == "evidence_v2":
+            return envelope(dict(checks=[dict(target=t, finding="private",
+                                              detail="bad", refs=[], sides=[]) for t in ("Q", "1", "2")]))
         return script.reply(path, body, n)
 
     script.fake.fail = reply
     args = params("d-natural")
     bundle = asyncio.run(experiment(*args, mock=script.fake.transport))
     row = bundle.data["samples"][1]
-    assert row["error"] == "INVALID_STRING" and not row["service_failure"]
+    assert row["error"] == "INVALID_STRING_FINDING_ENUM" and not row["service_failure"]
     assert row["tasks"][-1] == "evidence" and row["tasks"].count("evidence") == 1
     assert row["costs"]["llm"]["tokens"] == 3 * USAGE["total_tokens"]
     assert row["partial"]["binding"]["status"] == "found"
@@ -318,7 +319,7 @@ def test_review_schema_error_survives_projection_resume_and_scoring(scorer):
     summary = summarize(evaluate(bundle, [reference()], scorer))["arms"]["e7_natural"]
     assert summary["routes"] == {"multi": 1} and summary["stops"] == {"ROUND_LIMIT": 1}
     assert summary["bridge_fill_rate"] == summary["plan_valid_rate"] == 1
-    assert summary["failures"] == {"INVALID_STRING": 1} and summary["official"]["joint_f1"] == 0
+    assert summary["failures"] == {"INVALID_STRING_FINDING_ENUM": 1} and summary["official"]["joint_f1"] == 0
 
 
 def test_verification_projection_keeps_only_controlled_schema_errors():
@@ -326,14 +327,19 @@ def test_verification_projection_keeps_only_controlled_schema_errors():
     from deeprag.multihop.calls import _project
     from deeprag.query.tasks import VerificationRequest, _profiles, prepare
 
-    request = VerificationRequest("Where?", "Rome", "[S1] Born in Rome.")
+    request = VerificationRequest("Where?", "Rome", "[S1] Born in Rome.", ("S1",))
     body, identity, limits, _ = prepare(request, _profiles(CONFIGS), SETTINGS.llm)
-    claim = dict(claim="Rome", finding="supported", detail="private", citations=[])
+    claim = dict(claim="ALL", finding="supported", detail="private", refs=["S1"], sides=[])
     for content, code in (
         ("{private", "INVALID_JSON"),
         ({"private": []}, "OBJECT_FIELDS"),
         ({"claims": []}, "ARRAY_SHAPE"),
-        ({"claims": [dict(claim, detail="x" * 257)]}, "INVALID_STRING"),
+        ({"claims": [dict(claim, refs=[1])]}, "INVALID_STRING_REFS_TYPE"),
+        ({"claims": [dict(claim, claim="  ")]}, "INVALID_STRING_CLAIM_EMPTY"),
+        ({"claims": [dict(claim, detail="x" * 257)]}, "INVALID_STRING_DETAIL_LENGTH"),
+        ({"claims": [dict(claim, detail="private\ntext")]}, "INVALID_STRING_DETAIL_CHARACTER"),
+        ({"claims": [dict(claim, finding="private")]}, "INVALID_STRING_FINDING_ENUM"),
+        ({"claims": [dict(claim, refs=["private"])]}, "INVALID_REFERENCE"),
     ):
         saved = _project("verification_after", envelope(content).json(), 0, identity[-1],
                          limits.max_output_tokens, body)
@@ -362,7 +368,7 @@ def test_failed_verification_preserves_measured_tokens_and_completed_repair(scor
     script = Script()
 
     def reply(path, body, n):
-        if path == "completions" and body["response_format"]["json_schema"]["name"] == "verification_v1":
+        if path == "completions" and body["response_format"]["json_schema"]["name"] == "verification_v2":
             return httpx.Response(200, json={"model": model, "usage": USAGE})
         return script.reply(path, body, n)
 

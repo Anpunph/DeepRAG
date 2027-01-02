@@ -23,16 +23,15 @@ def packed(question, *facts, budget=1200):
     return pack(QuestionInput("private-id", question), hits, budget=budget)
 
 
-def check(target, kind, detail, *citations):
-    return dict(target=target, finding=kind, detail=detail,
-                citations=[dict(ref=r, quote=q) for r, q in citations])
+def check(target, kind, detail, *refs, sides=()):
+    return dict(target=target, finding=kind, detail=detail, refs=list(refs), sides=list(sides))
 
 
 def run(context, *rows, plan=None, reply=None):
     def answer(request):
         assert "authorization" not in request.headers
         body = json.loads(request.content)
-        assert body["response_format"]["json_schema"]["name"] == "evidence_v1"
+        assert body["response_format"]["json_schema"]["name"] == "evidence_v2"
         visible = json.loads(body["messages"][1]["content"])
         targets = {"Q": context.request.question}
         if plan:
@@ -41,6 +40,7 @@ def run(context, *rows, plan=None, reply=None):
         checks = body["response_format"]["json_schema"]["schema"]["properties"]["checks"]
         assert checks["minItems"] == checks["maxItems"] == len(targets)
         assert checks["items"]["properties"]["target"]["enum"] == list(targets)
+        assert checks["items"]["properties"]["refs"]["items"]["enum"] == list(context.request.allowed)
         assert "private-id" not in str(body) and "HIDDEN" not in str(body)
         return reply or envelope(dict(checks=list(rows)))
     return asyncio.run(assess(context, OfflineTasks(httpx.MockTransport(answer)), plan))
@@ -50,7 +50,7 @@ def test_single_only_sees_final_packed_evidence():
     context = packed(LOOKUP, ROME, "HIDDEN" * 30, budget=80)
     context.stats["gold"] = "HIDDEN"
     context.mapping["S1"]["private"] = "HIDDEN"
-    result = run(context, check("Q", "supported", "Birthplace given", ("S1", "born in Rome")))
+    result = run(context, check("Q", "supported", "Birthplace given", "S1"))
     assert result.status == "sufficient" and not result.gaps
     assert result.receipt.settled and result.receipt.usage.total == 585
     assert result.checks[0].refs == ("S1",)
@@ -60,22 +60,22 @@ def test_single_only_sees_final_packed_evidence():
 def test_quote_preserves_corpus_marks_without_relaxing_other_fields():
     quote = "in\u00a0Rome\u200e"
     context = packed(LOOKUP, f"Iris Vale was born {quote}.")
-    row = check("Q", "supported", "Birthplace", ("S1", quote))
+    row = check("Q", "supported", "Birthplace", "S1")
     result = run(context, row)
-    assert result.status == "sufficient" and result.checks[0].quotes == (quote,)
-    edited = check("Q", "supported", "Edited", ("S1", "in Rome"))
-    assert run(context, edited).error == "QUOTE_MISMATCH"
-    assert run(context, dict(row, detail=quote)).error == "INVALID_STRING"
-    for invalid in ("\u200e", "Rome\u202e"):
-        bad = check("Q", "supported", "Invalid", ("S1", invalid))
-        assert run(context, bad).error == "INVALID_STRING"
+    assert result.status == "sufficient" and result.checks[0].quotes == (f"Iris Vale was born {quote}.",)
+    assert run(context, dict(row, detail=quote)).error == "INVALID_STRING_DETAIL_CHARACTER"
+    conflict = packed(LOOKUP, f"Iris Vale was born {quote}.", PARIS)
+    for text, error in [(quote, None), ("in Rome", "QUOTE_MISMATCH"), ("\u200e", "INVALID_STRING_SIDES_EMPTY"),
+                        ("Rome\u202e", "INVALID_STRING_SIDES_CHARACTER")]:
+        disputed = check("Q", "conflict", "Different cities", "S1", "S2", sides=(text, "Paris"))
+        assert run(conflict, disputed).error == error
 
 
 def test_source_mapping_tracks_repeated_hop_headings_and_rejects_duplicate_origins():
     a = windows("Iris", ("Iris Vale is an author.", ROME))[0]
     b = windows("Book", ("A novel.",))[0]
     context = pack(QuestionInput("private-id", LOOKUP), [a, b], leaders=(a.chunk_id, b.chunk_id))
-    row = check("Q", "supported", "Birthplace", ("S3", "Rome"))
+    row = check("Q", "supported", "Birthplace", "S3")
     assert run(context, row).status == "sufficient"
     context.mapping["S3"] = context.mapping["S1"]
     with pytest.raises(DataError, match="UNMAPPED_EVIDENCE"):
@@ -106,8 +106,7 @@ def test_bridge_alternative_chain_and_disconnected_names():
     plan = setup(BRIDGE, case())[1].plan
     assert plan.valid
     alias = "Glass Harbor was written by Dawn, the pen name of Iris Vale."
-    link = ("S1", "Dawn, the pen name of Iris Vale")
-    city = ("S2", "born in Rome")
+    link, city = "S1", "S2"
     first = check("1", "supported", "Author identified", link)
     second = check("2", "supported", "Birthplace given", city)
     ok = run(packed(BRIDGE, alias, ROME), check("Q", "supported", "Alias links both", link, city),
@@ -123,7 +122,7 @@ def test_direct_evidence_answers_question_without_naming_planned_bridge():
     plan = setup(BRIDGE, case())[1].plan
     fact = "The author of Glass Harbor was born in Rome."
     result = run(packed(BRIDGE, fact),
-                 check("Q", "supported", "Birthplace given for the author", ("S1", fact)),
+                 check("Q", "supported", "Birthplace given for the author", "S1"),
                  check("1", "entity", "Author not named"),
                  check("2", "chain", "Cannot bind the name"), plan=plan)
     assert result.status == "sufficient" and not result.gaps
@@ -133,7 +132,7 @@ def test_direct_evidence_answers_question_without_naming_planned_bridge():
 def test_target_order_is_irrelevant_but_identity_and_grounding_are_required():
     plan = setup(BRIDGE, case())[1].plan
     context = packed(BRIDGE, "The author of Glass Harbor was born in Rome.")
-    q = check("Q", "supported", "Direct", ("S1", "born in Rome"))
+    q = check("Q", "supported", "Direct", "S1")
     a, b = check("1", "entity", "Unknown author"), check("2", "chain", "Missing link")
     result = run(context, a, b, q, plan=plan)
     assert result.status == "sufficient"
@@ -142,7 +141,9 @@ def test_target_order_is_irrelevant_but_identity_and_grounding_are_required():
     for rows in ((q, q, q), (q, q, a), (a, b, dict(q, target="3"))):
         assert run(context, *rows, plan=plan).error == "CHECK_TARGET_MISMATCH"
     assert run(context, a, plan=plan).error == "ARRAY_SHAPE"
-    assert run(context, a, b, dict(q, citations=[]), plan=plan).error == "MISSING_SUPPORT"
+    for missing in ("Q", "1", "2"):
+        rows = [dict(q, target=t, refs=[] if t == missing else ["S1"]) for t in ("1", "2", "Q")]
+        assert run(context, *rows, plan=plan).error == "MISSING_SUPPORT"
 
 
 @pytest.mark.parametrize("kind", ["entity", "relation"])
@@ -161,7 +162,7 @@ def test_comparison_requires_matching_dates_and_both_sides():
     assert plan.valid
     left = "Mount Ember was 500 meters high in 1990."
     right = "Mount Jade was 600 meters high in 1991."
-    a, b = ("S1", "500 meters"), ("S2", "600 meters")
+    a, b = "S1", "S2"
     first = check("1", "supported", "Ember measured", a)
     gap = run(packed(COMPARE, left, right), check("Q", "attribute", "No same-year pair", a, b),
               first, check("2", "attribute", "Need Jade height in 1990", b), plan=plan)
@@ -186,34 +187,34 @@ def test_rejected_rewrite_does_not_hide_valid_raw_steps_or_bypass_unsettled_plan
 
 
 def test_conflict_requires_two_distinct_grounded_sides():
-    row = check("Q", "conflict", "Incompatible birthplaces for Iris Vale",
-                ("S1", "Rome"), ("S2", "Paris"))
+    row = check("Q", "conflict", "Incompatible birthplaces for Iris Vale", "S1", "S2", sides=("Rome", "Paris"))
     result = run(packed(LOOKUP, ROME, PARIS), row)
     assert result.status == "conflict" and result.gaps[0].quotes == ("Rome", "Paris")
-    duplicate = check("Q", "conflict", "Two claims", ("S1", "Rome"), ("S2", "in Rome"))
+    duplicate = check("Q", "conflict", "Two claims", "S1", "S2", sides=("Rome", "in Rome"))
     assert run(packed(LOOKUP, ROME, ROME), duplicate).error == "MISSING_CONFLICT_SIDES"
 
 
 def test_conflict_preserves_unit_case_but_ignores_formatting():
     question = "What is the rated power?"
     low, high = "Rated power is 10 mW.", "Rated power is 10 MW."
-    row = check("Q", "conflict", "Different ratings", ("S1", "10 mW"), ("S2", "10 MW"))
+    row = check("Q", "conflict", "Different ratings", "S1", "S2", sides=("10 mW", "10 MW"))
     assert run(packed(question, low, high), row).status == "conflict"
     formatted = "10\u00a0mW\u200e"
-    same_line = check("Q", "conflict", "Duplicate", ("S1", low), ("S2", formatted))
+    same_line = dict(row, sides=[low, formatted])
     duplicate = packed(question, low, f"Rated power is {formatted}.")
     assert run(duplicate, same_line).error == "MISSING_CONFLICT_SIDES"
-    same_quote = check("Q", "conflict", "Duplicate", ("S1", "10 mW"), ("S2", formatted))
+    same_quote = dict(row, sides=["10 mW", formatted])
     other = packed(question, low, f"Rating: {formatted}.")
     assert run(other, same_quote).error == "MISSING_CONFLICT_SIDES"
 
 
 @pytest.mark.parametrize("row,code", [
     (check("Q", "supported", "No citation"), "MISSING_SUPPORT"),
-    (check("Q", "supported", "Not visible", ("S2", "Rome")), "INVALID_REFERENCE"),
-    (check("Q", "supported", "Invented", ("S1", "Paris")), "QUOTE_MISMATCH"),
-    (check("Q", "conflict", "One side", ("S1", "Rome")), "MISSING_CONFLICT_SIDES"),
-    (check("1", "supported", "Wrong step", ("S1", "Rome")), "CHECK_TARGET_MISMATCH"),
+    (check("Q", "supported", "Not visible", "S2"), "INVALID_REFERENCE"),
+    (check("Q", "supported", "Wrong format", "[S1]"), "INVALID_REFERENCE"),
+    (check("Q", "supported", "Invented", "S1", sides=["Paris"]), "QUOTE_MISMATCH"),
+    (check("Q", "conflict", "One side", "S1", sides=["Rome"]), "MISSING_CONFLICT_SIDES"),
+    (check("1", "supported", "Wrong step", "S1"), "CHECK_TARGET_MISMATCH"),
     ({"answer": "Rome"}, "OBJECT_FIELDS"),
 ])
 def test_invalid_judgment_is_a_technical_error(row, code):

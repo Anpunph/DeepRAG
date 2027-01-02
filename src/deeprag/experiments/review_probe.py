@@ -25,7 +25,7 @@ from deeprag.retrieval.chunks import Chunk
 from .e6_pair import E7_WORK
 
 SOURCE = "40ff35a03a08f65966204076ebf5787b7cf9d55d8466ca1c09ff6598579a6452"
-RUN = "e7-review-94fea2a"
+RUN = "e7-review-94fea2a-r2"
 ARM = "e7_natural"
 
 
@@ -160,7 +160,7 @@ def main():
     budget = _budget(len(jobs))
     profile = replace(Profile(**data["profile"]), online_requests=budget.total.requests)
     binding = digest([SOURCE, RUN, configuration(), asdict(budget), [j[3] for j in jobs]])
-    summary = dict(binding=binding, stages=Counter(j[1] for j in jobs),
+    summary = dict(run=RUN, binding=binding, stages=Counter(j[1] for j in jobs),
                    limit=asdict(budget.total), nominal_limit_cny=budget.total.nominal / UNITS)
     if args.action == "run":
         if args.approved_binding != binding:
