@@ -52,8 +52,16 @@ def _sentences(packed: Packed) -> dict[str, tuple[str, int]]:
 async def _pack(state: State, runtime: Runtime[Execution]) -> dict:
     ctx = runtime.context
     after = bool(state.get("feedback"))
+    journal = ctx.gateway.journal
+    if not after and journal.batch.experiment:
+        # The graph has finished its initial route even if the first review fails.
+        plan = state.get("plan")
+        journal.node("initial_route", ctx.root, dict(
+            route=state["route"], route_reason=state["route_reason"], stop=state["stop"],
+            progress=state["progress"], plan_valid=plan.valid if plan else None,
+            decisions=[asdict(d) for d in state["decisions"]]))
     parent = digest([state["parent"], [asdict(d) for d in state["decisions"]]])
-    ranking, packed = pack_traces(ctx.gateway.journal, state["traces"], parent, after=after)
+    ranking, packed = pack_traces(journal, state["traces"], parent, after=after)
     updates = dict(ranking=ranking, packed=packed)
     if after:
         previous, current = _sentences(state["packed"]), _sentences(packed)

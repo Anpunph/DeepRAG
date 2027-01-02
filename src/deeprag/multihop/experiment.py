@@ -296,7 +296,8 @@ def _partial(journal):
     reviews = [saved[k] for k in ("evidence", "verification", "evidence_after", "verification_after")
                if k in saved]
     suffix = "_after" if traces and traces[-1]["decision"]["source"] == "feedback" else ""
-    return dict(traces=traces, reviews=reviews, feedback=saved.get("feedback"),
+    return dict(saved.get("initial_route", {}), plan=saved.get("plan"), binding=saved.get("bridge"),
+                traces=traces, reviews=reviews, feedback=saved.get("feedback"),
                 ranking=saved.get("merge" + suffix, {}), packed=saved.get("pack" + suffix, {}))
 
 

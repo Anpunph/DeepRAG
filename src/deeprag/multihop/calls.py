@@ -15,8 +15,7 @@ from deeprag.generation.budget import Usage, charge, usage_of
 from deeprag.generation.offline import _object, _reject_constant
 from deeprag.query.contracts import Receipt
 from deeprag.query.tasks import (
-    Result, TaskRequest, _parse, _profiles, prepare,
-    _BRIDGE_SCHEMA, _DECOMPOSITION, _FEEDBACK_SCHEMA, _FINDING, _VERIFICATION, _list, _record, _validate,
+    Result, TaskRequest, _parse, _profiles, prepare, _BRIDGE_SCHEMA, _DECOMPOSITION, _validate,
 )
 from deeprag.retrieval import embedding, rerank
 from deeprag.retrieval.dense import sha
@@ -24,9 +23,7 @@ from deeprag.retrieval.dense import sha
 from .ledger import Cap, Journal
 from .profile import FEEDBACK_TASKS, PATHS, SERVICES
 
-_STRUCTURED = {"plan": _DECOMPOSITION, "bridge": _BRIDGE_SCHEMA,
-               "evidence": _record(checks=_list(_FINDING, 1, 3)),
-               "verification": _VERIFICATION, "feedback": _FEEDBACK_SCHEMA}
+_STRUCTURED = {"plan": _DECOMPOSITION, "bridge": _BRIDGE_SCHEMA}
 
 
 def _usage(task: str, data: dict) -> tuple[int, int]:
@@ -47,7 +44,7 @@ def _usage(task: str, data: dict) -> tuple[int, int]:
     return used.total, charge(SETTINGS.llm, used)
 
 
-def _project(task: str, data: dict, pairs: int, bound: int, output: int) -> dict:
+def _project(task: str, data: dict, pairs: int, bound: int, output: int, payload: bytes) -> dict:
     """Whitelist only fields required by existing parsers. No headers or hidden reasoning."""
     if task == "embed":
         embedding.parse(data, 1)
@@ -66,10 +63,21 @@ def _project(task: str, data: dict, pairs: int, bound: int, output: int) -> dict
         raise DataError("USAGE_LIMIT")
     message = qwen._response(data, used)
     content = message.text
-    if message.finish_reason == "stop":
+    usage = dict(prompt_tokens=used.prompt, completion_tokens=used.completion,
+                 total_tokens=used.total, prompt_tokens_details={"cached_tokens": used.cached})
+    if used.reasoning is not None:
+        usage["completion_tokens_details"] = {"reasoning_tokens": used.reasoning}
+    kind = task.removesuffix("_after")
+    if message.finish_reason == "stop" and kind in ("evidence", "verification", "feedback"):
+        # Use the actual request schema. Retain the failure code, not unvalidated text.
+        schema = json.loads(payload)["response_format"]["json_schema"]["schema"]
+        try:
+            _parse(content, schema)
+        except DataError as exc:
+            return dict(model=SETTINGS.llm.model, usage=usage, validation_error=exc.code)
+    elif message.finish_reason == "stop":
         try:
             parsed = json.loads(content, object_pairs_hook=_object, parse_constant=_reject_constant)
-            kind = task.removesuffix("_after")
             if kind in _STRUCTURED:
                 _validate(parsed, _STRUCTURED[kind])
             elif not isinstance(parsed, dict) or parsed.keys() - {"answer", "citations"}:
@@ -78,10 +86,6 @@ def _project(task: str, data: dict, pairs: int, bound: int, output: int) -> dict
             content = "{}"
         except (ValueError, RecursionError):
             content = "{"
-    usage = dict(prompt_tokens=used.prompt, completion_tokens=used.completion,
-                 total_tokens=used.total, prompt_tokens_details={"cached_tokens": used.cached})
-    if used.reasoning is not None:
-        usage["completion_tokens_details"] = {"reasoning_tokens": used.reasoning}
     finish = "content_filter" if message.finish_reason == "refusal" else message.finish_reason
     return dict(model=SETTINGS.llm.model, usage=usage, choices=[
         dict(finish_reason=finish, message=dict(role="assistant", content=content))])
@@ -158,12 +162,15 @@ class JournalTasks:
             raise DataError("INPUT_BUDGET")
         data = await self.gateway.chat(self.task, self.parent, body)
         used = usage_of(data["usage"])
-        message = qwen._response(data, used)
         receipt = Receipt(*identity, used)
+        if "validation_error" in data:
+            return Result(receipt, None, data["validation_error"])
+        message = qwen._response(data, used)
+        if self.task in FEEDBACK_TASKS and message.finish_reason != "stop":
+            code = "SERVICE_REFUSAL" if message.finish_reason == "refusal" else "INCOMPLETE_OUTPUT"
+            return Result(receipt, None, code)
         if message.finish_reason == "refusal":
             raise DataError("SERVICE_REFUSAL")
-        if self.task in FEEDBACK_TASKS and message.finish_reason != "stop":
-            return Result(receipt, None, "INCOMPLETE_OUTPUT")
         try:
             return Result(receipt, _parse(message.text, schema), None)
         except DataError as exc:
@@ -300,7 +307,7 @@ class Gateway:
         result = None
         if status == 200:
             try:
-                result = _project(task, data, limit.pairs, bound, output)
+                result = _project(task, data, limit.pairs, bound, output, payload)
             except DataError as error:
                 reason = error.code
         retry = (reason in ("RATE_LIMIT", "UNAVAILABLE", "NOT_SENT")

@@ -53,14 +53,14 @@ class Script:
         link = [dict(ref="S1", quote=FACT)]
         city = [dict(ref="S2", quote="born in Lume")] if found else []
         if name == "evidence_v1":
-            assert set(user) == {"question", "evidence", "subquestions"}
+            assert set(user) == {"targets", "evidence"} and "Q" in user["targets"]
             if "born in Rome" in user["evidence"]:
                 sides = [dict(ref="S1", quote="born in Rome"), dict(ref="S2", quote="born in Paris")]
                 return envelope(dict(checks=[dict(target="Q", finding="conflict",
                                                   detail="Disputed birthplace", citations=sides)]))
             kind = "supported" if found or self.post else "chain"
             checks = [dict(target="Q", finding=kind, detail="Author birthplace", citations=link + city)]
-            if user["subquestions"]:
+            if "1" in user["targets"]:
                 checks += [dict(target="1", finding="supported", detail="Author", citations=link),
                            dict(target="2", finding="supported" if found else "attribute",
                                 detail="Birthplace of Iris Vale", citations=city)]

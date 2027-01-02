@@ -108,8 +108,6 @@ def grounded_citations(row, lines):
 
 
 def _finding(row, target, question, lines):
-    if row["target"] != target:
-        raise DataError("CHECK_TARGET_MISMATCH")
     refs, quotes = grounded_citations(row, lines)
     return Finding(target, question, row["finding"], row["detail"], refs, quotes)
 
@@ -126,20 +124,23 @@ async def assess(packed: Packed, tasks, plan: Plan | None = None) -> Assessment:
     if (plan and not plan.error and plan.kind in ("bridge", "comparison")
             and len(plan.steps) == 2 and all(c.passed for s in plan.steps for c in s.raw_checks)):
         steps = tuple(s.raw for s in plan.steps)
-    questions = (request.question, *steps)
-    targets = ("Q", "1", "2")[:len(questions)]
     lines = visible_lines(packed)
     if not lines:
         checks = tuple(Finding(t, q, "empty", "No visible evidence.", (), ())
-                       for t, q in zip(targets, questions, strict=True))
+                       for t, q in zip(("Q", "1", "2"), (request.question, *steps)))
         return Assessment("insufficient", checks, None)
 
-    result = await tasks.exchange(EvidenceRequest(request.question, steps, request.context))
+    review = EvidenceRequest(request.question, steps, request.context)
+    result = await tasks.exchange(review)
     if result.error:
         return Assessment("error", (), result.receipt, result.error)
     try:
-        checks = tuple(_finding(row, t, q, lines) for row, t, q in
-                       zip(result.content["checks"], targets, questions, strict=True))
+        rows = result.content["checks"]
+        by_target = {row["target"]: row for row in rows}
+        targets = review.targets
+        if len(by_target) != len(rows) or by_target.keys() != targets.keys():
+            raise DataError("CHECK_TARGET_MISMATCH")
+        checks = tuple(_finding(by_target[t], t, q, lines) for t, q in targets.items())
     except DataError as exc:
         return Assessment("error", (), result.receipt, exc.code)
 

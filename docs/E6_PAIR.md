@@ -113,3 +113,25 @@ e7_pair_batch run "$BATCH" --approved-binding "$APPROVED" --confirmed-free-data
 ```
 
 结果包在 `$ROOT/acceptance/e7-pairs/<批次名>.json`，汇总在同一目录下的 `evaluation/summary.json`。
+
+## 5. E7 小样本评审复验
+
+[复验入口](../src/deeprag/experiments/review_probe.py)使用 [94fea2a 的 d-natural 封存包](RESULTS.md#p5-05-e7-development-正式配对)及对应的历史 SQLite 账本。按页首 Linux 环境运行离线预检。程序核对封存校验值、账本绑定和入模映射，从原轨迹重算装箱，读取当时的规划或回答。无需 Lite、向量、重排或评测标签。
+
+```bash
+"$PY" -m pytest -q -rs -p no:cacheprovider --data-root "$ROOT" \
+  tests/phase5/test_assessment.py tests/phase5/test_verification.py \
+  tests/phase5/test_e7_pair.py::test_review_schema_error_survives_projection_resume_and_scoring \
+  tests/phase5/test_e7_pair.py::test_verification_projection_keeps_only_controlled_schema_errors \
+  tests/phase5/test_e7_pair.py::test_review_probe_reuses_only_original_judgment_inputs
+"$PY" -m deeprag.experiments.review_probe plan
+```
+
+`plan` 输出 13 次初判、7 次验答及预算绑定。后续获批后，仅在注入 `RAG_LLM_API_KEY` 的环境中用该绑定运行或续跑。使用独立账本 `$ROOT/runs/p303-mock-v1/e7-review-94fea2a/`，已结算的操作复用原回执。已结算的内容过滤记为样本技术失败 `SERVICE_REFUSAL`，其余样本继续。
+
+```bash
+"$PY" -m deeprag.experiments.review_probe run \
+  --approved-binding "$APPROVED" --confirmed-free-data
+```
+
+`outcomes` 按阶段、历史错误或成功、复验错误或判断汇总。`usage` 含实际请求、Token 和名义费用计量单位，`nominal_cny` 以元计。选样、上界及解释见[复验方案](EVALUATION_PLAN.md#e7-评审专项复验)。

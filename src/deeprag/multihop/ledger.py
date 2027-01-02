@@ -174,9 +174,6 @@ class Batch:
     def approve(cls, run_id: str, entries: list, budget: Budget, *,
                 experiment: Profile | None = None, cohort: str = "") -> "Batch":
         """The trusted builder binds all visible projections before dispatch."""
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_id) or not entries:
-            raise DataError("INVALID_RUN")
-        budget.validate()
         p = experiment or profile()
         members, scopes, questions = {}, {}, {}
         for trial, index in entries:
@@ -192,6 +189,14 @@ class Batch:
                     != (scope.split, trial.item.question)):
                 raise DataError("INCONSISTENT_MEMBERS")
             members[trial.key] = digest(asdict(trial))
+        return cls._register(run_id, members, budget, experiment, cohort)
+
+    @classmethod
+    def _register(cls, run_id, members, budget, experiment, cohort):
+        """Persist a validated cohort, including review-only jobs from a sealed run."""
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_id) or not members:
+            raise DataError("INVALID_RUN")
+        budget.validate()
         folder = REGISTRY / run_id
         if folder.absolute() != outside_repo(folder):
             raise DataError("INVALID_RUN_PATH")

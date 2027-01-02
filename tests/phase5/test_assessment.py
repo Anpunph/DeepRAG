@@ -34,8 +34,13 @@ def run(context, *rows, plan=None, reply=None):
         body = json.loads(request.content)
         assert body["response_format"]["json_schema"]["name"] == "evidence_v1"
         visible = json.loads(body["messages"][1]["content"])
-        assert visible == dict(question=context.request.question, evidence=context.request.context,
-                               subquestions=[s.raw for s in plan.steps] if plan else [])
+        targets = {"Q": context.request.question}
+        if plan:
+            targets.update({str(s.id): s.raw for s in plan.steps})
+        assert visible == dict(targets=targets, evidence=context.request.context)
+        checks = body["response_format"]["json_schema"]["schema"]["properties"]["checks"]
+        assert checks["minItems"] == checks["maxItems"] == len(targets)
+        assert checks["items"]["properties"]["target"]["enum"] == list(targets)
         assert "private-id" not in str(body) and "HIDDEN" not in str(body)
         return reply or envelope(dict(checks=list(rows)))
     return asyncio.run(assess(context, OfflineTasks(httpx.MockTransport(answer)), plan))
@@ -123,6 +128,21 @@ def test_direct_evidence_answers_question_without_naming_planned_bridge():
                  check("2", "chain", "Cannot bind the name"), plan=plan)
     assert result.status == "sufficient" and not result.gaps
     assert [c.kind for c in result.checks] == ["supported", "entity", "chain"]
+
+
+def test_target_order_is_irrelevant_but_identity_and_grounding_are_required():
+    plan = setup(BRIDGE, case())[1].plan
+    context = packed(BRIDGE, "The author of Glass Harbor was born in Rome.")
+    q = check("Q", "supported", "Direct", ("S1", "born in Rome"))
+    a, b = check("1", "entity", "Unknown author"), check("2", "chain", "Missing link")
+    result = run(context, a, b, q, plan=plan)
+    assert result.status == "sufficient"
+    assert [(c.target, c.question) for c in result.checks] == [
+        ("Q", BRIDGE), ("1", plan.steps[0].raw), ("2", plan.steps[1].raw)]
+    for rows in ((q, q, q), (q, q, a), (a, b, dict(q, target="3"))):
+        assert run(context, *rows, plan=plan).error == "CHECK_TARGET_MISMATCH"
+    assert run(context, a, plan=plan).error == "ARRAY_SHAPE"
+    assert run(context, a, b, dict(q, citations=[]), plan=plan).error == "MISSING_SUPPORT"
 
 
 @pytest.mark.parametrize("kind", ["entity", "relation"])
