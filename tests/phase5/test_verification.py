@@ -25,9 +25,11 @@ def context(*facts):
     return pack(ITEM, chunks), {c.chunk_id: c for c in chunks}
 
 
-def claim(text, kind, detail, *citations):
-    return dict(claim=text, finding=kind, detail=detail,
-                citations=[dict(ref=r, quote=q) for r, q in citations])
+def claim(text, kind, *refs, sides=()):
+    row = dict(finding=kind, refs=list(refs), sides=list(sides))
+    if text is not None:
+        row["claim"] = text
+    return row
 
 
 def run(data, answer, refs, *claims, prediction=None, expected=None, reply=None):
@@ -40,8 +42,16 @@ def run(data, answer, refs, *claims, prediction=None, expected=None, reply=None)
         sent.append(len(request.content))
         assert "authorization" not in request.headers
         body = json.loads(request.content)
-        assert body["response_format"]["json_schema"]["name"] == "verification_v1"
+        assert body["response_format"]["json_schema"]["name"] == "verification_v3"
         assert body["max_completion_tokens"] == 512
+        schema = body["response_format"]["json_schema"]["schema"]["properties"]["claims"]
+        assert "detail" not in schema["items"]["properties"]
+        if "claim" not in schema["items"]["properties"]:
+            assert schema["minItems"] == schema["maxItems"] == 1
+        else:
+            assert "claim" in schema["items"]["required"]
+        ids = schema["items"]["properties"]["refs"]["items"]["enum"]
+        assert ids == [r for r in packed.request.allowed if r in refs]
         visible = json.loads(body["messages"][1]["content"])
         assert visible == dict(question=ITEM.question, answer=answer,
                                evidence=expected if expected is not None else packed.request.context)
@@ -62,12 +72,12 @@ def test_alternative_chain_resolves_original_sources_and_projects_only_cited_sen
     packed.mapping["S2"]["private"] = "HIDDEN"
     hidden = windows("Other", ("HIDDEN retrieved only",))[0]
     catalog[hidden.chunk_id] = hidden
-    row = claim("Rome", "supported", "Author linked by alias", ("S2", "Dawn, the pen name of Iris Vale"),
-                ("S3", "born in Rome"))
+    row = claim(None, "supported", "S2", "S3")
     refs = ["S3", "S2", "S3"]
     result = run(data, "Rome", refs, row, expected=f"[Book 1]\n[S2] {LINK}\n[Book 2]\n[S3] {CITY}\n")
     assert result.citation_status == "valid" and result.status == "supported" and not result.gaps
     assert result.receipt.settled and result.claims[0].refs == ("S2", "S3")
+    assert result.claims[0].claim == "Rome" and result.claims[0].quotes == (LINK, CITY)
     assert [s.ref for s in result.sources] == ["S2", "S3"] and refs == ["S3", "S2", "S3"]
     for source in result.sources:
         original = catalog[source.chunk_id]
@@ -77,44 +87,94 @@ def test_alternative_chain_resolves_original_sources_and_projects_only_cited_sen
 
 def test_valid_citation_does_not_supply_uncited_bridge():
     data = context(LINK, CITY)
-    row = claim("Rome", "chain", "Missing authorship link", ("S2", "born in Rome"))
+    row = claim(None, "chain", "S2")
     result = run(data, "Rome", ["S2"], row, expected=f"[Book 1]\n[S2] {CITY}\n")
     assert result.status == "chain" and result.citation_status == "valid"
-    assert result.gaps[0].detail == "Missing authorship link"
+    assert result.gaps[0].claim == "Rome" and result.gaps[0].quotes == (CITY,)
 
 
 def test_masked_chunk_uses_original_sentence_numbers_for_joint_support():
     chunk = windows("Book", ("HIDDEN removed", LINK, CITY), hidden=frozenset({0}))[0]
     data = pack(ITEM, [chunk]), {chunk.chunk_id: chunk}
-    row = claim("Rome", "supported", "Author and city", ("S1", LINK), ("S2", "Rome"))
+    row = claim(None, "supported", "S1", "S2")
     result = run(data, "Rome", ["S1", "S2"], row)
     assert result.status == "supported" and [s.sent_id for s in result.sources] == [1, 2]
 
 
 def test_partial_answer_keeps_only_unsupported_claim_in_gaps():
-    first = claim("Rome.", "supported", "Birthplace", ("S1", LINK), ("S2", "Rome"))
-    extra = claim("She was born in 1960.", "unsupported", "Birth year absent")
+    first = claim("Rome.", "supported", "S1", "S2")
+    extra = claim("She was born in 1960.", "unsupported")
     result = run(context(LINK, CITY), "Rome. She was born in 1960.", ["S1", "S2"], first, extra)
     assert result.status == "partial" and len(result.claims) == 2
     assert result.gaps == (result.claims[1],) and result.gaps[0].claim == extra["claim"]
 
 
+def test_unspaced_compound_answer_still_requires_full_coverage():
+    data = context("The list includes Rome.")
+    answer = "罗马和巴黎"
+    first = claim("罗马", "supported", "S1")
+    second = claim("和巴黎", "unsupported")
+    result = run(data, answer, ["S1"], first, second)
+    assert result.status == "partial" and result.gaps[0].claim == "和巴黎"
+    for incomplete in (first, dict(first, claim="ALL")):
+        assert run(data, answer, ["S1"], incomplete).error == "CLAIM_MISMATCH"
+
+
+@pytest.mark.parametrize("answer", ["Rome. She was born in 1960.", "Rome and Paris"])
+def test_all_cannot_turn_one_supported_fact_into_a_supported_compound_answer(answer):
+    row = claim("ALL", "supported", "S1", "S2")
+    result = run(context(LINK, CITY), answer, ["S1", "S2"], row)
+    assert result.error == "CLAIM_MISMATCH" and result.receipt.settled
+    assert result.status == "error" and not result.claims and not result.gaps
+
+
+def test_name_with_conjunction_can_still_be_one_verbatim_claim():
+    name = "Trinidad and Tobago"
+    row = claim(name, "supported", "S1")
+    result = run(context(f"The author of Glass Harbor was born in {name}."), name, ["S1"], row)
+    assert result.status == "supported" and result.claims[0].claim == name
+
+
+@pytest.mark.parametrize("answer", ["NYC", "ALL"])
+def test_single_value_binds_original_and_rejects_expanded_claims(answer):
+    data = context(f"The author of Glass Harbor was born in {answer}.")
+    row = claim(None, "supported", "S1")
+    result = run(data, answer, ["S1"], row)
+    assert result.status == "supported" and result.claims[0].claim == answer
+    expanded = dict(row, claim=f"The author was born in {answer}.")
+    assert run(data, answer, ["S1"], expanded).error == "OBJECT_FIELDS"
+    assert run(data, answer, ["S1"], expanded, expanded, expanded).error == "ARRAY_SHAPE"
+
+
+def test_expanded_answer_is_rejected_even_when_it_contains_the_original():
+    data = context(LINK, CITY)
+    answer = "Rome, according to Iris Vale"
+    row = claim("ALL", "supported", "S1", "S2")
+    assert run(data, answer, ["S1", "S2"], row).claims[0].claim == answer
+    for parts in [("The answer is ", answer, " in Italy."), ("ALL", answer)]:
+        result = run(data, answer, ["S1", "S2"], *(dict(row, claim=part) for part in parts))
+        assert result.error == "CLAIM_MISMATCH" and not result.claims
+
+
 def test_direct_counterevidence_and_conflicting_sources_are_distinct():
     direct = "The author of Glass Harbor was born in Paris."
-    row = claim("Rome", "contradicted", "Different birthplace", ("S1", "born in Paris"))
+    row = claim(None, "contradicted", "S1")
     result = run(context(direct), "Rome", ["S1"], row)
     assert result.status == "contradicted" and result.citation_status == "valid"
-    conflict = claim("Rome", "conflict", "Incompatible birthplaces",
-                     ("S1", LINK), ("S2", "Rome"), ("S3", "Paris"))
+    conflict = claim(None, "conflict", "S2", "S3", "S1", sides=("Rome", "Paris"))
     both = run(context(LINK, CITY, OTHER), "Rome", ["S1", "S2", "S3"], conflict)
-    assert both.status == "conflict" and both.gaps[0].quotes == (LINK, "Rome", "Paris")
+    assert both.status == "conflict" and both.gaps[0].quotes == ("Rome", "Paris", LINK)
+    swapped = dict(conflict, sides=["Paris", "Rome"])
+    assert run(context(LINK, CITY, OTHER), "Rome", ["S1", "S2", "S3"], swapped).error == "QUOTE_MISMATCH"
 
 
-def test_copied_answer_and_quote_preserve_corpus_marks():
+def test_bound_answer_and_quote_preserve_corpus_marks():
     city = "New\u00a0York\u200e"
-    row = claim(city, "supported", "Direct evidence", ("S1", city))
-    result = run(context(f"The author of Glass Harbor was born in {city}."), city, ["S1"], row)
-    assert result.status == "supported" and result.claims[0].quotes == (city,)
+    row = claim("ALL", "supported", "S1")
+    fact = f"The author of Glass Harbor was born in {city}."
+    result = run(context(fact), city, ["S1"], row)
+    assert result.status == "supported" and result.claims[0].quotes == (fact,)
+    assert result.claims[0].claim == city
 
 
 def test_empty_missing_invalid_and_noanswer_stay_distinct_without_dispatch():
@@ -148,7 +208,7 @@ def test_identical_sentence_in_skipped_edition_cannot_replace_the_visible_source
     packed = pack(ITEM, [first, second], leaders=tuple(catalog), fits=lambda req: len(req.allowed) <= 3)
     skipped, = packed.stats["skipped"]
     assert skipped["document_id"] == second.document_id
-    row = claim("Rome", "chain", "Missing author link", ("S3", "Rome"))
+    row = claim(None, "chain", "S3")
     valid = run((packed, catalog), "Rome", ["S3"], row, expected=f"[Iris]\n[S3] {CITY}\n")
     assert valid.sources[0].document_id == first.document_id
     packed.mapping["S3"].update(document_id=second.document_id, chunk_id=second.chunk_id)
@@ -180,12 +240,13 @@ def test_corrupt_chunk_and_unencodable_answer_fail_locally():
 
 
 @pytest.mark.parametrize("answer,row,code", [
-    ("Rome and Paris", claim("Rome", "supported", "Omitted tail", ("S1", "Rome")), "CLAIM_MISMATCH"),
-    ("Not Rome", claim("Rome", "supported", "Dropped negation", ("S1", "Rome")), "CLAIM_MISMATCH"),
-    ("Rome", claim("Rome", "supported", "Uncited bridge", ("S2", LINK)), "INVALID_REFERENCE"),
-    ("Rome", claim("Rome", "supported", "Invented", ("S1", "Paris")), "QUOTE_MISMATCH"),
-    ("Rome", claim("Rome", "supported", "No source"), "MISSING_SUPPORT"),
-    ("Rome", claim("Rome", "conflict", "One side", ("S1", "Rome")), "MISSING_CONFLICT_SIDES"),
+    ("Rome and Paris", claim("Rome", "supported", "S1"), "CLAIM_MISMATCH"),
+    ("Not Rome", claim("Rome", "supported", "S1"), "CLAIM_MISMATCH"),
+    ("Rome\u202e", claim("ALL", "supported", "S1"), "INVALID_STRING_CLAIM_CHARACTER"),
+    ("Rome", claim(None, "supported", "S2"), "INVALID_REFERENCE"),
+    ("Rome", claim(None, "supported", "S1", sides=["Paris"]), "QUOTE_MISMATCH"),
+    ("Rome", claim(None, "supported"), "MISSING_SUPPORT"),
+    ("Rome", claim(None, "conflict", "S1", sides=["Rome"]), "MISSING_CONFLICT_SIDES"),
 ])
 def test_judge_fault_is_not_a_semantic_gap(answer, row, code):
     result = run(context(CITY, LINK), answer, ["S1"], row, expected=f"[Book 0]\n[S1] {CITY}\n")

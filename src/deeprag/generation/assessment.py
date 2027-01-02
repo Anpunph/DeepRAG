@@ -18,7 +18,6 @@ class Finding:
     target: str
     question: str
     kind: str
-    detail: str
     refs: tuple[str, ...]
     quotes: tuple[str, ...]
 
@@ -88,30 +87,31 @@ def _claim_key(text: str) -> str:
 
 
 def grounded_citations(row, lines):
-    """Validate judge quotes within the caller's allowed evidence subset."""
+    """Bind selected IDs to visible originals, checking both sides of a dispute."""
     kind = row["finding"]
-    citations = row["citations"]
-    refs = tuple(c["ref"] for c in citations)
-    quotes = tuple(c["quote"] for c in citations)
+    refs = tuple(row["refs"])
+    sides = tuple(row["sides"])
     if any(ref not in lines for ref in refs):
         raise DataError("INVALID_REFERENCE")
-    if any(quote not in lines[ref] for ref, quote in zip(refs, quotes, strict=True)):
-        raise DataError("QUOTE_MISMATCH")
     if kind in ("supported", "partial", "contradicted") and not refs:
         raise DataError("MISSING_SUPPORT")
+    quotes = tuple(lines[r] for r in refs)
     if kind == "conflict":
-        # Two copies of one sentence cannot establish opposing claims.
-        if (len({_claim_key(lines[r]) for r in refs}) < 2
-                or len({_claim_key(q) for q in quotes}) < 2):
+        # A third sentence establishing a bridge cannot stand in for an opposing side.
+        if (len({_claim_key(q) for q in quotes[:2]}) != 2
+                or len({_claim_key(q) for q in sides}) != 2):
             raise DataError("MISSING_CONFLICT_SIDES")
+        if any(q not in line for q, line in zip(sides, quotes[:2], strict=True)):
+            raise DataError("QUOTE_MISMATCH")
+        quotes = sides + quotes[2:]
+    elif sides:
+        raise DataError("QUOTE_MISMATCH")
     return refs, quotes
 
 
 def _finding(row, target, question, lines):
-    if row["target"] != target:
-        raise DataError("CHECK_TARGET_MISMATCH")
     refs, quotes = grounded_citations(row, lines)
-    return Finding(target, question, row["finding"], row["detail"], refs, quotes)
+    return Finding(target, question, row["finding"], refs, quotes)
 
 
 async def assess(packed: Packed, tasks, plan: Plan | None = None) -> Assessment:
@@ -126,20 +126,23 @@ async def assess(packed: Packed, tasks, plan: Plan | None = None) -> Assessment:
     if (plan and not plan.error and plan.kind in ("bridge", "comparison")
             and len(plan.steps) == 2 and all(c.passed for s in plan.steps for c in s.raw_checks)):
         steps = tuple(s.raw for s in plan.steps)
-    questions = (request.question, *steps)
-    targets = ("Q", "1", "2")[:len(questions)]
     lines = visible_lines(packed)
     if not lines:
-        checks = tuple(Finding(t, q, "empty", "No visible evidence.", (), ())
-                       for t, q in zip(targets, questions, strict=True))
+        checks = tuple(Finding(t, q, "empty", (), ())
+                       for t, q in zip(("Q", "1", "2"), (request.question, *steps)))
         return Assessment("insufficient", checks, None)
 
-    result = await tasks.exchange(EvidenceRequest(request.question, steps, request.context))
+    review = EvidenceRequest(request.question, steps, request.context, tuple(lines))
+    result = await tasks.exchange(review)
     if result.error:
         return Assessment("error", (), result.receipt, result.error)
     try:
-        checks = tuple(_finding(row, t, q, lines) for row, t, q in
-                       zip(result.content["checks"], targets, questions, strict=True))
+        rows = result.content["checks"]
+        by_target = {row["target"]: row for row in rows}
+        targets = review.targets
+        if len(by_target) != len(rows) or by_target.keys() != targets.keys():
+            raise DataError("CHECK_TARGET_MISMATCH")
+        checks = tuple(_finding(by_target[t], t, q, lines) for t, q in targets.items())
     except DataError as exc:
         return Assessment("error", (), result.receipt, exc.code)
 

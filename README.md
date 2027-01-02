@@ -6,7 +6,7 @@ DeepRAG 的目标是构建一个能按问题复杂度选择检索路径、跨文
 
 ## Phase 5 证据反馈
 
-[E7](docs/DESIGN.md#p5-05-e7-实验接入) 沿用 E6-v2 路由和装箱，生成前判断与生成后验答共用一次补检，仍缺证或冲突时主动拒答。批量入口支持 Development 两协议下的 E6-v2/E7 自然与等预算配对、封存和复算。见[运行命令](docs/E6_PAIR.md#4-e7-四批配对)与[预算估算](docs/EVALUATION_PLAN.md#p5-05-用量估算)。当前仅做离线验证。
+[E7](docs/DESIGN.md#p5-05-e7-实验接入) 沿用 E6-v2 路由和装箱，生成前判断与生成后验答共用一次补检，仍缺证或冲突时主动拒答。[Development 正式配对](docs/RESULTS.md#p5-05-e7-development-正式配对)中 E7 技术失败 366/400 题次，四批 Joint F1 均低于 E6-v2。批量入口支持双协议配对、封存和复算。[三轮同样本评审](docs/RESULTS.md#p5-05-e7-第三轮评审复验)在故障富集样本上有效判断为 7/20 → 12/20 → 19/20，未验证语义正确性或整体问答收益。
 
 ## Phase 4 自适应检索
 
@@ -285,7 +285,7 @@ SUMS
 | v0.1 · Phase 1B | 真实模型生成答案与证据，记录质量、费用和延迟 | [PR #7](https://github.com/Anpunph/DeepRAG/pull/7) 已合并，[双协议 Smoke 验收通过](docs/RESULTS.md#phase-1b-真实问答) |
 | v0.2 · Phase 2 | Dense、RRF、重排与检索对照 | [第三批诊断与对照](docs/RESULTS.md#证据流与排名)必选项已验收并合并 |
 | v0.3 · Phase 3–4 | 改写、分解、固定两跳与 [LangGraph StateGraph 自适应检索](docs/DESIGN.md#自适应检索与反馈) | Phase 3 已验收，[E6](#phase-4-自适应检索) 已通过离线验收，三臂对照已完成，E6-v2 已完成 [Development 真实配对](docs/RESULTS.md#e6-v2-development-真实配对)和 [Mixed 路由评测](docs/RESULTS.md#mixed-v1-正式路由评测) |
-| v0.4 · Phase 5 | 证据充分性、补检、引用验证和拒答 | 已接入批量实验，待真实验证 |
+| v0.4 · Phase 5 | 证据充分性、补检、引用验证和拒答 | 已归档 E7 正式配对与三轮评审结果，暂时冻结第三轮评审策略 |
 | v1.0 · Phase 6–7 | [FastAPI、Function Calling、MCP、asyncio 与 Docker 演示](docs/DESIGN.md#6-服务与故障边界)，核心实验交付 | 规划 |
 
 仅完成 1A 时可展示检索和基础评测工程，不宣称已完成真实 Baseline RAG。

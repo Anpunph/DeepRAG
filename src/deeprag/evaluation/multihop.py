@@ -165,6 +165,7 @@ def _arm(rows, references, scorer, raw, *, pair_profile=None):
     from deeprag.multihop.profile import ADAPTIVE, E7
 
     catalogs, maps, predictions, details = {}, {}, [], []
+    bridge_plans = 0
     for row, ref in zip(rows, references, strict=True):
         key = ref["sample_id"]
         result = row["result"] or {}
@@ -184,17 +185,18 @@ def _arm(rows, references, scorer, raw, *, pair_profile=None):
         if result and not raw and result.get("status") != "refused":
             maps[key] = result["packed"]["mapping"]
             predictions.append(result["prediction"])
+        bridge_plans += observed.get("plan_valid") is True and observed["plan"]["kind"] == "bridge"
         details.append(dict(sample_id=key, **evidence(observed, catalogs[key], ref),
-                            failure=row["error"], stop=result.get("stop"),
-                            route=result.get("route"), route_reason=result.get("route_reason"),
-                            first_progress=next((event["reason"] for event in result.get("progress", [])), None),
+                            failure=row["error"], stop=observed.get("stop"),
+                            route=observed.get("route"), route_reason=observed.get("route_reason"),
+                            first_progress=next((event["reason"] for event in observed.get("progress", [])), None),
                             candidates=row["candidates"], logical_pairs=row["logical_pairs"],
                             seconds=row["seconds"], costs=row["costs"],
-                            plan_valid=result.get("plan_valid"), completed=result.get("completed", 0),
-                            binding=(result.get("binding") or {}).get("status"),
-                            fallback=result.get("route_reason") != "SINGLE_TARGET" and any(
-                                d["source"] == "original" for d in result.get("decisions", [])
-                                if result.get("plan"))))
+                            plan_valid=observed.get("plan_valid"), completed=result.get("completed", 0),
+                            binding=(observed.get("binding") or {}).get("status"),
+                            fallback=observed.get("route_reason") != "SINGLE_TARGET" and any(
+                                d["source"] == "original" for d in observed.get("decisions", [])
+                                if observed.get("plan"))))
         if pair_profile:
             prediction = result.get("prediction") or {}
             failure = row["error"] or prediction.get("error")
@@ -234,8 +236,7 @@ def _arm(rows, references, scorer, raw, *, pair_profile=None):
                                       if rows[0]["trial"]["arm"].startswith(("e5", "e6", "e7")) else 0),
                 bridge_fill_rate=ratio(sum(x["binding"] == "found" and x["plan_valid"] is True
                                            for x in details),
-                                      sum((r["result"] or {}).get("plan_valid") is True
-                                          and r["result"]["plan"]["kind"] == "bridge" for r in rows)),
+                                      bridge_plans),
                 nominal_cny=sum(c["nominal"] for c in costs.values()) / UNITS,
                 seconds={str(p): latency[math.ceil(p * len(rows) / 100) - 1] for p in (50, 95)},
                 reasons=dict(Counter(x["reason"] for x in details)),

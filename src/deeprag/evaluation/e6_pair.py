@@ -13,7 +13,7 @@ def _rate(count, n):
 
 def _arm(arm):
     rows = arm["rows"]
-    valid = [r for r in rows if not r["failure"]]
+    valid = [r for r in rows if not r["failure"] or ("feedback" in r and r["route"])]
     # Paired E7 runs retain completed retrievals even when a later operation failed.
     measured = rows if "status" in rows[0] else valid
     rounds = Counter(r["completed"] for r in measured)

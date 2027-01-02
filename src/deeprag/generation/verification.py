@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from deeprag.data.contracts import DataError
+from deeprag.query.constraints import printable_evidence
 from deeprag.query.contracts import Receipt, Source
 from deeprag.query.tasks import VerificationRequest, has_text
 from deeprag.retrieval.chunks import Chunk
@@ -16,7 +17,6 @@ from .offline import Packed, Prediction, QuestionInput
 class ClaimCheck:
     claim: str
     kind: str
-    detail: str
     refs: tuple[str, ...]
     quotes: tuple[str, ...]
 
@@ -76,18 +76,25 @@ def _evidence(sources: tuple[Source, ...]) -> str:
     return "".join(lines)
 
 
-def _claims(answer, rows, lines):
+def _claims(request, rows, lines):
     # A partial transcription could silently drop a qualifier or an unsupported claim.
+    answer = request.answer
     checks = []
     offset = 0
     for row in rows:
-        claim = row["claim"]
+        claim = answer if request.single_value else row["claim"]
+        if len(rows) == 1 and row.get("claim") == "ALL":
+            if not request.allow_all:
+                raise DataError("CLAIM_MISMATCH")
+            claim = answer
+            if not printable_evidence(claim):
+                raise DataError("INVALID_STRING_CLAIM_CHARACTER")
         start = answer.find(claim, offset)
         if start == -1 or answer[offset:start].strip():
             raise DataError("CLAIM_MISMATCH")
         offset = start + len(claim)
         refs, quotes = grounded_citations(row, lines)
-        checks.append(ClaimCheck(claim, row["finding"], row["detail"], refs, quotes))
+        checks.append(ClaimCheck(claim, row["finding"], refs, quotes))
     if answer[offset:].strip():
         raise DataError("CLAIM_MISMATCH")
     return tuple(checks)
@@ -132,17 +139,18 @@ async def verify(item: QuestionInput, packed: Packed, prediction: Prediction,
     if answer.strip().casefold() == "noanswer":
         return Verification("no_answer", "valid" if sources else "empty", sources)
     if not sources:
-        gap = ClaimCheck(answer, "unsupported", "No cited evidence.", (), ())
+        gap = ClaimCheck(answer, "unsupported", (), ())
         return Verification("unsupported", "empty", claims=(gap,))
 
     receipt = None
     try:
-        request = VerificationRequest(item.question, answer, _evidence(sources))
+        lines = {s.ref: s.text for s in sources}
+        request = VerificationRequest(item.question, answer, _evidence(sources), tuple(lines))
         result = await tasks.exchange(request)
         receipt = result.receipt
         if result.error:
             return Verification("error", "valid", sources, receipt=receipt, error=result.error)
-        checks = _claims(answer, result.content["claims"], {s.ref: s.text for s in sources})
+        checks = _claims(request, result.content["claims"], lines)
     except DataError as exc:
         return Verification("error", "valid", sources, receipt=receipt, error=exc.code)
     return Verification(_status(checks), "valid", sources, checks, receipt)
