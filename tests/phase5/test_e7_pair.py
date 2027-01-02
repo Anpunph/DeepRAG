@@ -235,8 +235,8 @@ def test_review_probe_reuses_only_original_judgment_inputs(monkeypatch, filtered
 
     args = params("d-natural", ("one", "two"))
     script = Script(post=True)
-    assert probe.RUN == "e7-review-94fea2a-r2"
-    failures = {"evidence_v2": {}, "verification_v2": {"claims": []}}
+    assert probe.RUN == "e7-review-94fea2a-r3"
+    failures = {"evidence_v3": {}, "verification_v3": {"claims": []}}
     originals = []
 
     def respond(request):
@@ -299,7 +299,7 @@ def test_review_schema_error_survives_projection_resume_and_scoring(scorer):
     script = Script()
 
     def reply(path, body, n):
-        if path == "completions" and body["response_format"]["json_schema"]["name"] == "evidence_v2":
+        if path == "completions" and body["response_format"]["json_schema"]["name"] == "evidence_v3":
             return envelope(dict(checks=[dict(target=t, finding="private",
                                               detail="bad", refs=[], sides=[]) for t in ("Q", "1", "2")]))
         return script.reply(path, body, n)
@@ -327,7 +327,7 @@ def test_verification_projection_keeps_only_controlled_schema_errors():
     from deeprag.multihop.calls import _project
     from deeprag.query.tasks import VerificationRequest, _profiles, prepare
 
-    request = VerificationRequest("Where?", "Rome", "[S1] Born in Rome.", ("S1",))
+    request = VerificationRequest("Where?", "New York", "[S1] Born in New York.", ("S1",))
     body, identity, limits, _ = prepare(request, _profiles(CONFIGS), SETTINGS.llm)
     claim = dict(claim="ALL", finding="supported", detail="private", refs=["S1"], sides=[])
     for content, code in (
@@ -336,8 +336,8 @@ def test_verification_projection_keeps_only_controlled_schema_errors():
         ({"claims": []}, "ARRAY_SHAPE"),
         ({"claims": [dict(claim, refs=[1])]}, "INVALID_STRING_REFS_TYPE"),
         ({"claims": [dict(claim, claim="  ")]}, "INVALID_STRING_CLAIM_EMPTY"),
-        ({"claims": [dict(claim, detail="x" * 257)]}, "INVALID_STRING_DETAIL_LENGTH"),
-        ({"claims": [dict(claim, detail="private\ntext")]}, "INVALID_STRING_DETAIL_CHARACTER"),
+        ({"claims": [dict(claim, sides=["x" * 161])]}, "INVALID_STRING_SIDES_LENGTH"),
+        ({"claims": [dict(claim, claim="private\ntext")]}, "INVALID_STRING_CLAIM_CHARACTER"),
         ({"claims": [dict(claim, finding="private")]}, "INVALID_STRING_FINDING_ENUM"),
         ({"claims": [dict(claim, refs=["private"])]}, "INVALID_REFERENCE"),
     ):
@@ -345,6 +345,10 @@ def test_verification_projection_keeps_only_controlled_schema_errors():
                          limits.max_output_tokens, body)
         assert saved["validation_error"] == code and saved["usage"]["total_tokens"] == 585
         assert "choices" not in saved and "private" not in str(saved)
+    for detail in ("", "private" * 40):
+        response = envelope({"claims": [dict(claim, detail=detail)]}).json()
+        saved = _project("verification_after", response, 0, identity[-1], limits.max_output_tokens, body)
+        assert "choices" in saved and "detail" not in str(saved["choices"]) and "private" not in str(saved)
 
 
 @pytest.mark.parametrize("query,status", [("THE AUTHOR OF GLASS HARBOR", "refused"),
@@ -368,7 +372,7 @@ def test_failed_verification_preserves_measured_tokens_and_completed_repair(scor
     script = Script()
 
     def reply(path, body, n):
-        if path == "completions" and body["response_format"]["json_schema"]["name"] == "verification_v2":
+        if path == "completions" and body["response_format"]["json_schema"]["name"] == "verification_v3":
             return httpx.Response(200, json={"model": model, "usage": USAGE})
         return script.reply(path, body, n)
 

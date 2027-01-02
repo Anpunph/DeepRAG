@@ -25,7 +25,7 @@ from deeprag.retrieval.chunks import Chunk
 from .e6_pair import E7_WORK
 
 SOURCE = "40ff35a03a08f65966204076ebf5787b7cf9d55d8466ca1c09ff6598579a6452"
-RUN = "e7-review-94fea2a-r2"
+RUN = "e7-review-94fea2a-r3"
 ARM = "e7_natural"
 
 

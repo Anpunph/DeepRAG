@@ -17,7 +17,6 @@ from .offline import Packed, Prediction, QuestionInput
 class ClaimCheck:
     claim: str
     kind: str
-    detail: str
     refs: tuple[str, ...]
     quotes: tuple[str, ...]
 
@@ -83,8 +82,8 @@ def _claims(request, rows, lines):
     checks = []
     offset = 0
     for row in rows:
-        claim = row["claim"]
-        if len(rows) == 1 and claim == "ALL":
+        claim = answer if request.single_value else row["claim"]
+        if len(rows) == 1 and row.get("claim") == "ALL":
             if not request.allow_all:
                 raise DataError("CLAIM_MISMATCH")
             claim = answer
@@ -95,7 +94,7 @@ def _claims(request, rows, lines):
             raise DataError("CLAIM_MISMATCH")
         offset = start + len(claim)
         refs, quotes = grounded_citations(row, lines)
-        checks.append(ClaimCheck(claim, row["finding"], row["detail"], refs, quotes))
+        checks.append(ClaimCheck(claim, row["finding"], refs, quotes))
     if answer[offset:].strip():
         raise DataError("CLAIM_MISMATCH")
     return tuple(checks)
@@ -140,7 +139,7 @@ async def verify(item: QuestionInput, packed: Packed, prediction: Prediction,
     if answer.strip().casefold() == "noanswer":
         return Verification("no_answer", "valid" if sources else "empty", sources)
     if not sources:
-        gap = ClaimCheck(answer, "unsupported", "No cited evidence.", (), ())
+        gap = ClaimCheck(answer, "unsupported", (), ())
         return Verification("unsupported", "empty", claims=(gap,))
 
     receipt = None

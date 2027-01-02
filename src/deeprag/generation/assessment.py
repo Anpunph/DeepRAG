@@ -18,7 +18,6 @@ class Finding:
     target: str
     question: str
     kind: str
-    detail: str
     refs: tuple[str, ...]
     quotes: tuple[str, ...]
 
@@ -112,7 +111,7 @@ def grounded_citations(row, lines):
 
 def _finding(row, target, question, lines):
     refs, quotes = grounded_citations(row, lines)
-    return Finding(target, question, row["finding"], row["detail"], refs, quotes)
+    return Finding(target, question, row["finding"], refs, quotes)
 
 
 async def assess(packed: Packed, tasks, plan: Plan | None = None) -> Assessment:
@@ -129,7 +128,7 @@ async def assess(packed: Packed, tasks, plan: Plan | None = None) -> Assessment:
         steps = tuple(s.raw for s in plan.steps)
     lines = visible_lines(packed)
     if not lines:
-        checks = tuple(Finding(t, q, "empty", "No visible evidence.", (), ())
+        checks = tuple(Finding(t, q, "empty", (), ())
                        for t, q in zip(("Q", "1", "2"), (request.question, *steps)))
         return Assessment("insufficient", checks, None)
 

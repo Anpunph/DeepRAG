@@ -107,7 +107,7 @@ def _request(state: State) -> FeedbackRequest:
                 target = target.replace("{bridge}", binding.entity)
         else:
             target = gap.claim
-        gaps.append((gap.kind, target, gap.detail, gap.quotes))
+        gaps.append((gap.kind, target, gap.quotes))
     return FeedbackRequest(state["trial"].item.question,
                            tuple(t.query for t in state["traces"]), tuple(gaps))
 

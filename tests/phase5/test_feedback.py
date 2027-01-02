@@ -47,31 +47,31 @@ class Script:
         if name == "feedback_v1":
             assert set(user) == {"question", "gaps", "visited"}
             return envelope(dict(query=self.query))
-        if name not in ("evidence_v2", "verification_v2", "answer_citations"):
+        if name not in ("evidence_v3", "verification_v3", "answer_citations"):
             return None
         found = "born in Lume" in user["evidence"]
         link = ["S1"]
         city = ["S2"] if found else []
-        if name == "evidence_v2":
+        if name == "evidence_v3":
             assert set(user) == {"targets", "evidence"} and "Q" in user["targets"]
             if "born in Rome" in user["evidence"]:
                 return envelope(dict(checks=[dict(target="Q", finding="conflict",
-                                                  detail="Disputed birthplace", refs=["S1", "S2"],
+                                                  refs=["S1", "S2"],
                                                   sides=["born in Rome", "born in Paris"])]))
             kind = "supported" if found or self.post else "chain"
-            checks = [dict(target="Q", finding=kind, detail="Author birthplace", refs=link + city, sides=[])]
+            checks = [dict(target="Q", finding=kind, refs=link + city, sides=[])]
             if "1" in user["targets"]:
-                checks += [dict(target="1", finding="supported", detail="Author", refs=link, sides=[]),
+                checks += [dict(target="1", finding="supported", refs=link, sides=[]),
                            dict(target="2", finding="supported" if found else "attribute",
-                                detail="Birthplace of Iris Vale", refs=city, sides=[])]
+                                refs=city, sides=[])]
             return envelope(dict(checks=checks))
         if name == "answer_citations":
             assert set(user) == {"question", "evidence"}
             return envelope(dict(answer="Lume" if found else "Paris",
                                  citations=["S1", "S2"] if found else ["S1"]))
         assert set(user) == {"question", "evidence", "answer"}
-        return envelope(dict(claims=[dict(claim="ALL", finding=self.final if found else "unsupported",
-                                          detail="Check birthplace", refs=link + city, sides=[])]))
+        return envelope(dict(claims=[dict(finding=self.final if found else "unsupported",
+                                          refs=link + city, sides=[])]))
 
     def of(self, name):
         return [user for task, user in self.calls if task == name]
@@ -104,9 +104,9 @@ def test_third_round_before_or_after_answer(post):
         assert request["gaps"][0][1] == "Paris"
     else:
         assert "Iris Vale" in request["gaps"][1][1]
-    assert len(script.of("evidence_v2")) == 2
-    assert len(script.of("answer_citations")) == len(script.of("verification_v2")) == 1 + post
-    assert "Lume" not in script.of("evidence_v2")[0]["evidence"]
+    assert len(script.of("evidence_v3")) == 2
+    assert len(script.of("answer_citations")) == len(script.of("verification_v3")) == 1 + post
+    assert "Lume" not in script.of("evidence_v3")[0]["evidence"]
     assert "Lume" in result["packed"]["request"]["context"]
     assert result["reviews"][-1]["sources"][1]["title"] == "Records"
     assert result["work"]["mock_attempts"] == len(script.fake.requests)
@@ -126,15 +126,15 @@ def test_repeated_full_evidence_fits_without_losing_gap_links():
     from deeprag.config import CONFIGS, SETTINGS
     from deeprag.query.tasks import FeedbackRequest, _profiles, prepare
 
-    text = "Evidence. " * 90
-    gaps = tuple(("chain", target, "Missing link", (text,)) for target in ("Question", "Author", "City"))
+    text = "Evidence. " * 100
+    gaps = tuple(("chain", target, (text,)) for target in ("Question", "Author", "City"))
     request = FeedbackRequest("Where was the author born?", ("The author",), gaps)
     payload, identity, limits, _ = prepare(request, _profiles(CONFIGS), SETTINGS.llm)
     visible = json.loads(json.loads(payload)["messages"][1]["content"])
     assert identity[-1] == len(payload) + 128 <= limits.max_input_tokens
     assert list(visible["quotes_by_id"].values()) == [text]
-    assert [(k, t, d, tuple(visible["quotes_by_id"][q] for q in ids))
-            for k, t, d, ids in visible["gaps"]] == list(gaps)
+    assert [(k, t, tuple(visible["quotes_by_id"][q] for q in ids))
+            for k, t, ids in visible["gaps"]] == list(gaps)
 
 
 def test_equal_depth_for_original_fallback_and_third_round():
@@ -191,16 +191,16 @@ def test_evicted_conflict_needs_new_support_for_the_question(post, resolved):
         if name == "answer_citations":
             return envelope(dict(answer="Lume" if corrected else "Rome",
                                  citations=["S1", "S2"] if initial else support))
-        conflict = initial and (not post or name == "verification_v2")
-        row = dict(finding="conflict" if conflict else "supported", detail="Birthplace",
+        conflict = initial and (not post or name == "verification_v3")
+        row = dict(finding="conflict" if conflict else "supported",
                    refs=["S1", "S2"] if conflict else support, sides=sides if conflict else [])
-        if name == "evidence_v2":
+        if name == "evidence_v3":
             return envelope(dict(checks=[dict(target="Q", **row)]))
-        return envelope(dict(claims=[dict(claim="ALL", **row)]))
+        return envelope(dict(claims=[row]))
 
     script.fake.fail = reply
     result = execute(script, texts=texts, question="Where was Iris Vale born?")
-    first, second = script.of("evidence_v2")
+    first, second = script.of("evidence_v3")
     assert "born in Paris" in first["evidence"] and "born in Paris" not in second["evidence"]
     assert result["feedback"]["prior_mapping"]["S2"]["title"] == "Archive"
     assert result["packed"]["mapping"]["S2"]["title"] == "Records"
@@ -213,7 +213,7 @@ def test_evicted_conflict_needs_new_support_for_the_question(post, resolved):
         assert result["status"] == "refused" and result["prediction"] is None
         assert result["refusal"] == dict(stage="verification" if post else "evidence",
                                          reason="conflict", stop="CONFLICT_EVIDENCE_DROPPED")
-    assert len(script.of("answer_citations")) == len(script.of("verification_v2")) == post + resolved
+    assert len(script.of("answer_citations")) == len(script.of("verification_v3")) == post + resolved
 
 
 def test_duplicate_query_does_not_spend_a_retrieval_or_release_the_first_answer():
@@ -228,7 +228,7 @@ def test_no_new_evidence_refuses_without_repeating_judgment(texts):
     script = Script()
     result = execute(script, texts=texts, question="Where was Iris Vale born?")
     assert result["refusal"]["stop"] == "NO_NEW_EVIDENCE"
-    assert len(script.of("evidence_v2")) == len(texts) and not script.of("answer_citations")
+    assert len(script.of("evidence_v3")) == len(texts) and not script.of("answer_citations")
     if not texts:
         assert result["feedback"]["gaps"][0][0] == "empty"
 
@@ -263,7 +263,7 @@ def test_technical_error_and_generator_no_answer_are_not_semantic_gaps(answer, r
     else:
         with pytest.raises(DataError, match="UNKNOWN_CITATION"):
             execute(script)
-    assert not script.of("verification_v2") and not script.of("feedback_v1")
+    assert not script.of("verification_v3") and not script.of("feedback_v1")
 
 
 def test_third_hop_cannot_reset_the_arm_budget():

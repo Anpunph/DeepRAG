@@ -120,7 +120,12 @@ e7_pair_batch run "$BATCH" --approved-binding "$APPROVED" --confirmed-free-data
 
 ```bash
 "$PY" -m pytest -q -rs -p no:cacheprovider --data-root "$ROOT" \
-  tests/phase5/test_assessment.py tests/phase5/test_verification.py \
+  tests/phase5/test_assessment.py::test_detail_cannot_veto_a_check_or_supply_missing_support \
+  tests/phase5/test_verification.py::test_single_value_binds_original_and_rejects_expanded_claims \
+  tests/phase5/test_verification.py::test_unspaced_compound_answer_still_requires_full_coverage \
+  tests/phase5/test_verification.py::test_partial_answer_keeps_only_unsupported_claim_in_gaps \
+  tests/phase5/test_verification.py::test_direct_counterevidence_and_conflicting_sources_are_distinct \
+  tests/phase5/test_feedback.py::test_third_round_before_or_after_answer \
   tests/phase5/test_feedback.py::test_repeated_full_evidence_fits_without_losing_gap_links \
   tests/phase5/test_e7_pair.py::test_review_schema_error_survives_projection_resume_and_scoring \
   tests/phase5/test_e7_pair.py::test_verification_projection_keeps_only_controlled_schema_errors \
@@ -128,7 +133,7 @@ e7_pair_batch run "$BATCH" --approved-binding "$APPROVED" --confirmed-free-data
 "$PY" -m deeprag.experiments.review_probe plan
 ```
 
-第二轮 `plan` 输出 `run=e7-review-94fea2a-r2`、13 次初判、7 次验答和新绑定。后续获批后，仅在注入 `RAG_LLM_API_KEY` 的环境中用该绑定运行或续跑。使用独立账本 `$ROOT/runs/p303-mock-v1/e7-review-94fea2a-r2/`，已结算的操作复用原回执。已结算的内容过滤记为样本技术失败 `SERVICE_REFUSAL`，其余样本继续。
+第三轮 `plan` 输出 `run=e7-review-94fea2a-r3`、13 次初判、7 次验答和新绑定。后续获批后，仅在注入 `RAG_LLM_API_KEY` 的环境中用该绑定运行或续跑。使用独立账本 `$ROOT/runs/p303-mock-v1/e7-review-94fea2a-r3/`，已结算的操作复用原回执。已结算的内容过滤记为样本技术失败 `SERVICE_REFUSAL`，其余样本继续。
 
 ```bash
 "$PY" -m deeprag.experiments.review_probe run \

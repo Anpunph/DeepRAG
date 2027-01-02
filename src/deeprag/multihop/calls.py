@@ -72,7 +72,7 @@ def _project(task: str, data: dict, pairs: int, bound: int, output: int, payload
         # Use the actual request schema. Retain the failure code, not unvalidated text.
         schema = json.loads(payload)["response_format"]["json_schema"]["schema"]
         try:
-            _parse(content, schema)
+            content = canonical(_parse(content, schema)).decode()
         except DataError as exc:
             return dict(model=SETTINGS.llm.model, usage=usage, validation_error=exc.code)
     elif message.finish_reason == "stop":
@@ -95,7 +95,7 @@ def chat_limit(task: str, body: bytes) -> tuple[Cap, int, int]:
     obj = json.loads(body)
     kind = task.removesuffix("_after")
     names = {"plan": "plan_v2", "bridge": "bridge_v1", "answer": "answer_citations",
-             "evidence": "evidence_v2", "verification": "verification_v2", "feedback": "feedback_v1"}
+             "evidence": "evidence_v3", "verification": "verification_v3", "feedback": "feedback_v1"}
     model = SETTINGS.llm
     if (kind not in names or obj["response_format"]["json_schema"]["name"] != names[kind]
             or obj["model"] != model.model
