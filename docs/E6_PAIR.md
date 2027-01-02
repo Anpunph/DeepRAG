@@ -133,7 +133,7 @@ e7_pair_batch run "$BATCH" --approved-binding "$APPROVED" --confirmed-free-data
 "$PY" -m deeprag.experiments.review_probe plan
 ```
 
-第三轮 `plan` 输出 `run=e7-review-94fea2a-r3`、13 次初判、7 次验答和新绑定。后续获批后，仅在注入 `RAG_LLM_API_KEY` 的环境中用该绑定运行或续跑。使用独立账本 `$ROOT/runs/p303-mock-v1/e7-review-94fea2a-r3/`，已结算的操作复用原回执。已结算的内容过滤记为样本技术失败 `SERVICE_REFUSAL`，其余样本继续。
+[第三轮](RESULTS.md#p5-05-e7-第三轮评审复验)已完成。`plan` 输出 `run=e7-review-94fea2a-r3`、13 次初判、7 次验答和绑定。`run` 在注入 `RAG_LLM_API_KEY` 的环境中使用获批绑定 `APPROVED`。使用独立账本 `$ROOT/runs/p303-mock-v1/e7-review-94fea2a-r3/`，已结算的操作复用原回执。已结算的内容过滤记为样本技术失败 `SERVICE_REFUSAL`，其余样本继续。
 
 ```bash
 "$PY" -m deeprag.experiments.review_probe run \
